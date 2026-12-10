@@ -1,0 +1,56 @@
+max_steps = 20
+seq_len = 83968
+
+[run]
+name = "qwen36-35b-math-grpo-r3-sync-80k-20-1210"
+
+[deployment]
+orchestrator_on_inference = true
+
+[weight_broadcast]
+type = "filesystem"
+pull = true
+
+[weight_broadcast.delta]
+interval = 50
+
+[inference.vllm]
+max_model_len = 83968
+enable_return_routed_experts = true
+enable_expert_parallel = true
+enable_ep_weight_filter = true
+enable_prefix_caching = true
+enforce_eager = false
+
+[inference.vllm.additional_config]
+gdn_prefill_backend = "triton"
+
+[trainer]
+enable_router_replay = true
+
+[orchestrator]
+batch_size = 32
+max_staleness = 0
+strict_on_policy = true
+
+[orchestrator.concurrency]
+max_inflight = 128
+
+[orchestrator.renderer]
+name = "qwen3.6"
+enable_thinking = true
+
+[orchestrator.train.sampling]
+max_completion_tokens = 81920
+
+[monitors.file]
+
+[trainer.control]
+host = "127.0.0.1"
+port = 18040
+admin_token_var = "PRIME_RL_ADMIN_TOKEN"
+
+[orchestrator.control]
+host = "127.0.0.1"
+port = 18041
+admin_token_var = "PRIME_RL_ADMIN_TOKEN"

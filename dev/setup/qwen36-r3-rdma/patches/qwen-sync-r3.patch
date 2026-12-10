@@ -1,0 +1,511 @@
+diff --git a/packages/prime-rl-configs/src/prime_rl/configs/orchestrator.py b/packages/prime-rl-configs/src/prime_rl/configs/orchestrator.py
+index d077e3a1e04595790dd76499fcedcf2a850c871a..7ec48029628a8fa442e8088e914d2d3b102a2339 100644
+--- a/packages/prime-rl-configs/src/prime_rl/configs/orchestrator.py
++++ b/packages/prime-rl-configs/src/prime_rl/configs/orchestrator.py
+@@ -571,6 +571,9 @@ class OrchestratorConfig(BaseConfig):
+     max_steps: int | None = None
+     """Maximum training steps. If None, runs indefinitely."""
+
++    strict_on_policy: bool = False
++    """Finish sampling a batch using one policy, then wait for every engine to apply its update."""
++
+     max_staleness: Annotated[int, Live()] = Field(8, ge=0)
+     """Maximum token staleness: the version a batch trains on (v{step-1}) minus the policy version that sampled the token, queue time included. Engines label each sampled token with the policy step (vLLM ``weight_versions``); unlabelled tokens (Dynamo engines) count as old as their episode's dispatch version. Older tokens are masked out of every loss component; the rest of the sample still trains with its own advantage and inference logprobs. A sample is dropped only when nothing is left to train. Rollouts are never cancelled for staleness. Higher values yield better throughput at the cost of noisier, more off-policy updates."""
+
+diff --git a/src/prime_rl/inference/vllm/worker/filesystem.py b/src/prime_rl/inference/vllm/worker/filesystem.py
+index 864c7f6455daf24c716ab35c4a5d5fae5a238c9e..f0ba7cbdbc8b125b06022ae1431dbb87dd2dd002 100644
+--- a/src/prime_rl/inference/vllm/worker/filesystem.py
++++ b/src/prime_rl/inference/vllm/worker/filesystem.py
+@@ -1,5 +1,6 @@
+ import itertools
+ import json
++import os
+ import time
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from math import prod
+@@ -301,6 +302,18 @@ class FileSystemWeightUpdateWorker(WeightRPCMixin, Worker):
+         events.append(torch.cuda.Event(enable_timing=True))
+         events[-1].record()
+
++    def record_qwen_layout(self, step_dir: str) -> int:
++        """Record the loader's sparse coordinates on a disposable engine."""
++        if os.environ.get("PRL_RECORD_BOOT_MAP") != "1":
++            raise RuntimeError("Only the isolated layout builder may record coordinates")
++        index = CheckpointIndexMap(self._model(), read_manifest(Path(step_dir))["tensors"])
++        language = {name for name in checkpoint_index(self._boot_dir())
++                    if name == "lm_head.weight" or name.startswith("model.language_model.")}
++        missing = language - index.records.keys()
++        if missing:
++            raise ValueError(f"Missing Qwen text weights in checkpoint index: {sorted(missing)}")
++        return len(language)
++
+     def _build_index_map(self, step_dir: Path) -> None:
+         """At a sparse run's first update, while the engine still holds its boot weights: map checkpoint tensors to
+         the params (where the boot weights are, after the engine's processing), and find which ones this worker holds
+@@ -321,6 +334,19 @@ class FileSystemWeightUpdateWorker(WeightRPCMixin, Worker):
+         if moved:
+             logger.info(f"Moved {moved} index map writes to where the engine's kernel layout holds them")
+         boot = checkpoint_index(boot_dir)
++        if os.environ.get("PRL_QWEN_BOOT_MAP"):
++            world = get_world_group().world_size
++            language = {name for name in boot if name == "lm_head.weight" or name.startswith("model.language_model.")}
++            partial = []
++            for name in language:
++                elements = prod(boot[name][0])
++                is_expert = name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))
++                holds = sum(rows * cols for _, rows, _, cols, *_ in index_map.records.get(name, ()))
++                if holds * (world if is_expert else 1) != elements:
++                    partial.append(name)
++            if partial:
++                raise ValueError(f"Incomplete Qwen checkpoint element coverage: {sorted(partial)}")
++            logger.info(f"Verified full logical coverage of all {len(language)} Qwen text tensors")
+
+         def read_tensor(name: str) -> torch.Tensor:
+             shape, dtype, _ = boot[name]
+@@ -330,7 +356,7 @@ class FileSystemWeightUpdateWorker(WeightRPCMixin, Worker):
+
+         index_map.fp8_layout(model, read_tensor)
+         if next(model.parameters()).is_cuda:
+-            index_map.fused_tables(warm_up=True)
++            index_map.fused_tables(warm_up=not bool(os.environ.get("PRL_QWEN_BOOT_MAP")))
+         self.index_map = index_map
+
+     def _write_layout(self, broadcast_dir: Path) -> None:
+@@ -402,6 +428,16 @@ class FileSystemWeightUpdateWorker(WeightRPCMixin, Worker):
+         if any_mismatch.item():
+             names_off = [canonical[index] for index in mismatched.nonzero().flatten().tolist()[:8]]
+             raise RuntimeError(f"Weights at {label} diverged from the trainer: {names_off or 'on a TP peer'}")
++        if os.environ.get("PRL_QWEN_BOOT_MAP") and get_world_group().world_size == 8 and label.startswith("step_"):
++            expert_names = [name for name in names if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))]
++            name_ids = {name: i for i, name in enumerate(names)}
++            indices = [name_ids[name] for name in expert_names]
++            parts = torch.stack((held[indices], totals[indices]), dim=1).tolist()
++            report = {name: [count, value, self.index_map.numel[name], expected[name]]
++                      for name, (count, value) in zip(expert_names, parts)}
++            directory = Path(os.environ["PRL_QWEN_BOOT_MAP"]).parent / "expert-checks" / label
++            directory.mkdir(parents=True, exist_ok=True)
++            write_file(directory / f"rank_{get_world_group().rank_in_group}.json", json.dumps(report).encode())
+         logger.info(f"Verified the weights at {label} in {time.perf_counter() - start:.2f}s")
+
+     def _coverage(self, names: list[str], held: torch.Tensor) -> tuple:
+diff --git a/src/prime_rl/inference/vllm/worker/sparse_apply.py b/src/prime_rl/inference/vllm/worker/sparse_apply.py
+index 9e79cb9d7deb5791f58b736d9a117918a2af8923..a75519053e46ca708e97efbc8cfb9cc1d95c5b72 100644
+--- a/src/prime_rl/inference/vllm/worker/sparse_apply.py
++++ b/src/prime_rl/inference/vllm/worker/sparse_apply.py
+@@ -78,7 +78,7 @@ def _sparse_apply_kernel(
+     row = index // num_cols
+     col = index % num_cols
+     total = tl.zeros([BLOCK], dtype=tl.int64)
+-    for k in tl.static_range(MAX_WRITES):
++    for k in range(MAX_WRITES):
+         write = writes_ptr + (name * MAX_WRITES + k) * 10
+         row0 = tl.load(write + 0, mask=valid, other=0)
+         rows = tl.load(write + 1, mask=valid, other=0)
+diff --git a/src/prime_rl/inference/vllm/worker/weight_transfer.py b/src/prime_rl/inference/vllm/worker/weight_transfer.py
+index 713d4cd3263e9888c18f6b2423d647e9e432bc55..0d7de0f7196911b387f38295af76952034dcd778 100644
+--- a/src/prime_rl/inference/vllm/worker/weight_transfer.py
++++ b/src/prime_rl/inference/vllm/worker/weight_transfer.py
+@@ -1,9 +1,13 @@
+ import hashlib
++import json
++import os
+ from collections import defaultdict
+ from dataclasses import replace
+ from math import prod
++from pathlib import Path
+ from typing import Iterable, Iterator, Literal
+
++import msgspec
+ import torch
+ from torch.nn import Module
+ from vllm.config import set_current_vllm_config
+@@ -166,6 +170,60 @@ def load_weights_checkpoint_layerwise(
+                 setattr(module, name, original)
+
+
++class _RecordedWeightLayout(msgspec.Struct, forbid_unknown_fields=True):
++    manifest: str
++    # name -> [(row0, rows, col0, cols, param, offset, row_stride, col_stride)]
++    records: dict[str, list[tuple[int, int, int, int, str, int, int, int]]]
++    shapes: dict[str, list[int]]
++    dtypes: dict[str, str]
++    unpatchable: list[str]
++
++
++def _local_qwen_writes(layout: _RecordedWeightLayout, model: Module):
++    """Restrict full-replica Qwen coordinates to the experts owned by this vLLM worker."""
++    live = dict(model.named_parameters())
++    shapes = {name: torch.Size(shape) for name, shape in layout.shapes.items()}
++    sharded = {name for name, shape in shapes.items() if live[name].shape != shape}
++    if not sharded:
++        return layout.records, shapes
++    owners = {}
++    for layer in model.modules():
++        if hasattr(layer, "expert_map_manager"):
++            for param in layer.parameters(recurse=False):
++                owners[id(param)] = layer
++    maps = {}
++    for name in sharded:
++        shape = shapes[name]
++        param = live[name]
++        owner = owners.get(id(param))
++        if (len(shape) != 3 or shape[0] != 256 or param.shape[1:] != shape[1:]
++                or owner is None or owner.expert_map_manager.expert_map is None):
++            raise ValueError(f"Unsupported expert-parallel checkpoint layout for {name}: {shape} -> {param.shape}")
++        experts = owner.expert_map_manager.expert_map.tolist()
++        if len(experts) != shape[0] or sorted(i for i in experts if i >= 0) != list(range(param.shape[0])):
++            raise ValueError(f"Incomplete global-to-local expert map for {name}")
++        maps[name] = prod(shape[1:]), experts
++        shapes[name] = param.shape
++    local = {}
++    for source_name, writes in layout.records.items():
++        kept = []
++        for write in writes:
++            row0, rows, col0, cols, name, offset, rs, cs = write
++            if name in maps:
++                stride, experts = maps[name]
++                global_expert, relative = divmod(offset, stride)
++                if relative + (rows - 1) * rs + (cols - 1) * cs >= stride:
++                    raise ValueError(f"Checkpoint block crosses an expert boundary in {source_name}")
++                local_expert = experts[global_expert]
++                if local_expert < 0:
++                    continue
++                offset = local_expert * stride + relative
++            kept.append((row0, rows, col0, cols, name, offset, rs, cs))
++        if kept:
++            local[source_name] = kept
++    return local, shapes
++
++
+ class CheckpointIndexMap:
+     """Maps flat checkpoint (HF) indices to flat indices of the live vLLM params.
+
+@@ -193,21 +251,24 @@ class CheckpointIndexMap:
+             param_name = param_names.get(destination.untyped_storage()._cdata)
+             shape = tensors[name][0] if name is not None else None
+             num_cols = shape[-1] if shape else 1
+-            source_2d = source.view(1, -1) if source.dim() == 1 else source
+-            destination_2d = destination.view(1, -1) if destination.dim() == 1 else destination
++            # vLLM copies a 2-D slice per local expert from a stacked HF weight.
++            # Convolution weights can also carry extra contiguous leading axes.
++            source_2d = source.view(-1, source.shape[-1] if source.ndim else 1)
++            destination_2d = destination.view(-1, destination.shape[-1] if destination.ndim else 1)
+             if name is not None and source.dtype != destination.dtype:
+                 # Cast on load (e.g. an fp32 norm from a bf16 checkpoint): loaded by value, no deltas
+                 unpatchable.add(name)
+             if (
+                 name is None
+                 or param_name is None
+-                or len(shape) > 2
+                 or source.shape != destination.shape
+-                or source.dim() > 2
+                 or source_2d.stride(-1) != 1
+                 or (source_2d.shape[0] > 1 and source_2d.stride(0) != num_cols)
+             ):
+-                raise NotImplementedError("Sparse weight deltas need plain block copies from checkpoint tensors")
++                raise NotImplementedError(
++                    f"Sparse weight map for {name} -> {param_name} needs a row block: checkpoint={shape}, "
++                    f"source={source.shape}/{source.stride()}, destination={destination.shape}/{destination.stride()}"
++                )
+             row0, col0 = divmod(source.storage_offset(), num_cols)
+             records[name].append(
+                 (row0, source_2d.shape[0], col0, source_2d.shape[1], param_name, destination.storage_offset())
+@@ -215,6 +276,15 @@ class CheckpointIndexMap:
+             )
+             return destination
+
++        def record_assignment(destination: torch.Tensor, key, value):
++            # GDN convolution loaders assign checkpoint slices with tensor[index] = source.
++            if destination.untyped_storage()._cdata in param_names:
++                if not isinstance(value, torch.Tensor):
++                    raise NotImplementedError("Non-tensor assignment into a traced model weight")
++                record_copy_(destination[key], value)
++                return
++            original_setitem(destination, key, value)
++
+         def placeholders():
+             for name, (shape, dtype) in tensors.items():
+                 if name.endswith("_scale_inv"):
+@@ -225,19 +295,46 @@ class CheckpointIndexMap:
+                 source_names[tensor.untyped_storage()._cdata] = name
+                 yield name, tensor
+
+-        swapped = _restore_checkpoint_format(model)
+-        original_copy = torch.Tensor.copy_
+-        try:
+-            param_names = {}
+-            for name, param in model.named_parameters():
+-                if param.storage_offset() == 0 and param.is_contiguous():
+-                    param_names.setdefault(param.untyped_storage()._cdata, name)
+-                    shapes[name] = param.shape
+-            torch.Tensor.copy_ = record_copy_
+-            model.load_weights(placeholders())  # type: ignore
+-        finally:
+-            torch.Tensor.copy_ = original_copy
+-            _restore_kernel_format(swapped)
++        path = os.environ.get("PRL_QWEN_BOOT_MAP")
++        building = os.environ.get("PRL_RECORD_BOOT_MAP") == "1"
++        signature = hashlib.sha256(json.dumps(tensors, sort_keys=True).encode()).hexdigest() if path else None
++        if path and not building:
++            layout = msgspec.json.decode(Path(path).read_bytes(), type=_RecordedWeightLayout)
++            if layout.manifest != signature:
++                raise ValueError("Sparse layout does not match the trainer manifest")
++            live = dict(model.named_parameters())
++            if any(str(live[name].dtype) != dtype for name, dtype in layout.dtypes.items()):
++                raise ValueError("Sparse layout does not match the engine dtypes")
++            records, shapes = _local_qwen_writes(layout, model)
++            unpatchable = set(layout.unpatchable)
++        else:
++            swapped = _restore_checkpoint_format(model)
++            original_copy = torch.Tensor.copy_
++            original_setitem = torch.Tensor.__setitem__
++            try:
++                param_names = {}
++                for name, param in model.named_parameters():
++                    if param.storage_offset() == 0 and param.is_contiguous():
++                        param_names.setdefault(param.untyped_storage()._cdata, name)
++                        shapes[name] = param.shape
++                torch.Tensor.copy_ = record_copy_
++                torch.Tensor.__setitem__ = record_assignment
++                model.load_weights(placeholders())  # type: ignore
++            finally:
++                torch.Tensor.__setitem__ = original_setitem
++                torch.Tensor.copy_ = original_copy
++                _restore_kernel_format(swapped)
++            if path:
++                live = dict(model.named_parameters())
++                used = {write[4] for writes in records.values() for write in writes}
++                layout = _RecordedWeightLayout(
++                    signature, dict(records), {name: list(shapes[name]) for name in used},
++                    {name: str(live[name].dtype) for name in used}, sorted(unpatchable),
++                )
++                target = Path(path)
++                tmp = target.with_suffix(".partial")
++                tmp.write_bytes(msgspec.json.encode(layout))
++                tmp.replace(target)
+
+         live = dict(model.named_parameters())
+         used = list(dict.fromkeys(write[4] for writes in records.values() for write in writes))
+diff --git a/src/prime_rl/orchestrator/dispatcher.py b/src/prime_rl/orchestrator/dispatcher.py
+index 1b01acb527be8ea8eaf5a078c7eeca44bdff7444..985ea936fb3e1e5cb8fa83b38cdcc405b6b7d814 100644
+--- a/src/prime_rl/orchestrator/dispatcher.py
++++ b/src/prime_rl/orchestrator/dispatcher.py
+@@ -171,6 +171,7 @@ class Dispatcher:
+         unconsumed_train_rollouts: Callable[[], int] | None = None,
+         batch_size: Callable[[], int] | None = None,
+         trainer_rate: Callable[[], float | None] | None = None,
++        allow_train_group: Callable[[], bool] | None = None,
+     ) -> None:
+         self.policy = policy
+         self.policy_weights_change = policy_weights_change
+@@ -198,6 +199,7 @@ class Dispatcher:
+         self.unconsumed_train_rollouts = unconsumed_train_rollouts
+         self.batch_size = batch_size
+         self.trainer_rate = trainer_rate
++        self.allow_train_group = allow_train_group
+         # Rollouts of the train episodes waiting in ``out_q``, and of every train episode finished so far
+         self.queued_train_rollouts = 0
+         self.finished_train_rollouts = 0
+@@ -545,6 +547,8 @@ class Dispatcher:
+                 continue
+             return await self.schedule_group_episode(gid, group)
+
++        if kind == "train" and self.allow_train_group is not None and not self.allow_train_group():
++            return False
+         if kind == "train" and not self.train_admission_open():
+             return False
+         fresh = self.next_fresh_group(kind, envs)
+diff --git a/src/prime_rl/orchestrator/orchestrator.py b/src/prime_rl/orchestrator/orchestrator.py
+index ea5b69d02372a04c03f14627583ef90d29f66882..3bbf485097e5537f1df3e3995b16c11d6622f1ec 100644
+--- a/src/prime_rl/orchestrator/orchestrator.py
++++ b/src/prime_rl/orchestrator/orchestrator.py
+@@ -87,7 +87,9 @@ from prime_rl.orchestrator.types import (
+     TrainBatch,
+ )
+ from prime_rl.orchestrator.utils import (
++    episode_group_id,
+     eval_work,
++    train_work,
+     intercept_vf_logging,
+     max_rollout_staleness,
+     min_fresh_version,
+@@ -426,6 +428,7 @@ class Orchestrator:
+             unconsumed_train_rollouts=lambda: self.train_sink.batchable_rollouts() + self.step_loop.unshipped_rollouts,
+             batch_size=lambda: self.train_sink.batch_size,
+             trainer_rate=lambda: self.trainer_rate,
++            allow_train_group=self.allow_sync_group if config.strict_on_policy else None,
+         )
+         self.concurrency.bind(
+             set_limit=self.dispatcher.set_limit,
+@@ -783,6 +786,9 @@ class Orchestrator:
+             step_time = (now - self.last_batch_at) if self.last_batch_at is not None else 0.0
+             self.last_batch_at = now
+
++            if config.strict_on_policy:
++                await self.check_sync_batch(batch, step)
++
+             effective = batch.cohort.effective
+             n_trainable = await asyncio.to_thread(
+                 lambda: sum(is_trainable(record.trace) for record in effective.records)
+@@ -1494,6 +1500,44 @@ class Orchestrator:
+             self.control_requested.clear()
+             self.apply_control()
+
++    def allow_sync_group(self) -> bool:
++        if self.step_loop.phase is not Phase.COLLECTING or self.policy.version != self.progress.step - 1:
++            return False
++        # A finished group reserves its accepted samples. A group still scoring reserves its drawn size.
++        admitted = Counter(episode_group_id(ep) for ep in self.train_sink.episode_by_trace.values())
++        reserved = sum(admitted.get(gid, size) for gid, (_, _, size) in self.train_source.open_groups.items())
++        return reserved < self.train_sink.batch_size
++
++    async def check_sync_batch(self, batch: TrainBatch, step: int) -> None:
++        self.dispatcher.dispatch_allowed.clear()
++        async with self.dispatcher.scheduling_lock:
++            if self.dispatcher.inflight_train_count or self.dispatcher.groups:
++                raise RuntimeError("Training would overlap active rollout groups")
++        version = step - 1
++        engines = await self.admin_plane.served_versions()
++        if not engines or any(v != version for v in engines) or self.policy.version != version:
++            raise RuntimeError(f"Step {step}: expected v{version} on all inference engines, found {engines}")
++        labeled = 0
++        for episode in batch.cohort.episodes:
++            work = train_work(episode)
++            if work.policy is None or work.policy.start != version or work.policy.end != version:
++                raise RuntimeError(f"Step {step}: rollout {episode.id} crossed a policy boundary")
++            for trace in episode.traces:
++                if set(trace.versions) != {version} or trace.versions[version] <= 0:
++                    raise RuntimeError(f"Step {step}: unexpected token versions {trace.versions}")
++                labeled += trace.versions[version]
++        if len(batch.samples) != self.train_sink.batch_size:
++            raise RuntimeError(f"Step {step}: incomplete training batch")
++        receipt = dict(step=step, engines=engines, samples=len(batch.samples), token_version=version,
++                       labeled_tokens=labeled, inflight=self.dispatcher.inflight_train_count, time=time.time())
++        path = self.config.output_dir / "logs" / "latest" / "sync-batches.jsonl"
++        with path.open("a") as stream:
++            stream.write(json.dumps(receipt) + "\n")
++        # A partially failed group can overshoot the target by less than one group.
++        extra = {episode_group_id(ep) for ep in self.train_sink.episode_by_trace.values()}
++        self.train_sink.discard_queued()
++        self.train_source.close_groups(extra)
++
+     def update_dispatch_gate(self) -> None:
+         """Pause/resume the dispatcher based on how far the in-flight batch runs
+         ahead of ``policy.version``. ``progress.step`` is always the batch being
+@@ -1504,10 +1548,11 @@ class Orchestrator:
+         lead = (self.progress.step - 1) - self.policy.version
+         gate = self.dispatcher.dispatch_allowed
+         was_set = gate.is_set()
+-        if lead > TARGET_LAG:
++        limit = 0 if self.config.strict_on_policy else TARGET_LAG
++        if lead > limit or (self.config.strict_on_policy and self.step_loop.phase is not Phase.COLLECTING):
+             if was_set:
+                 get_logger().info(
+-                    f"Pausing dispatcher until inference applies policy v{self.progress.step - 1 - TARGET_LAG} "
++                    f"Pausing dispatcher until inference applies policy v{self.progress.step - 1 - limit} "
+                     f"(currently v{self.policy.version})"
+                 )
+             gate.clear()
+diff --git a/src/prime_rl/trainer/models/conversion_ops.py b/src/prime_rl/trainer/models/conversion_ops.py
+index 5c2b583230c7b5a0a5c8fd87dab43e2e9653e603..187c73c7c6f6feb84a6f3e0a38e55ac340117612 100644
+--- a/src/prime_rl/trainer/models/conversion_ops.py
++++ b/src/prime_rl/trainer/models/conversion_ops.py
+@@ -232,6 +232,15 @@ class SplitConcat(ConvOp):
+         if not all(key in sd for key, _ in self.parts):
+             return
+         tensors = [sd.pop(key) for key, _ in self.parts]
++        base = tensors[0]._base
++        if tensors[0].is_meta and base is not None and all(t._base is base for t in tensors):
++            sizes = [t.size(self.dim) for t in tensors]
++            if sum(sizes) == base.size(self.dim) and all(
++                t.shape == view.shape and t.stride() == view.stride() and t.storage_offset() == view.storage_offset()
++                for t, view in zip(tensors, base.split(sizes, dim=self.dim))
++            ):
++                sd[self.combined] = base
++                return
+         sd[self.combined] = torch.cat(tensors, dim=self.dim)
+
+
+diff --git a/src/prime_rl/trainer/models/qwen3_5/modeling_qwen3_5.py b/src/prime_rl/trainer/models/qwen3_5/modeling_qwen3_5.py
+index 1acc51624f9635ce6c4bd3a6b3c65f2acacb2ee5..f4ba6beb9d87d8f6c18e6f3998c3db675cabe068 100644
+--- a/src/prime_rl/trainer/models/qwen3_5/modeling_qwen3_5.py
++++ b/src/prime_rl/trainer/models/qwen3_5/modeling_qwen3_5.py
+@@ -178,7 +178,9 @@ class Qwen3_5Model(Qwen3_5PreTrainedModel):
+
+         hidden_states = inputs_embeds
+         for layer_index, decoder_layer in enumerate(self.layers):
+-            layer_routed_experts = routed_experts[:, :, layer_index] if routed_experts is not None else None
++            layer_routed_experts = (
++                routed_experts[:, :, layer_index].contiguous() if routed_experts is not None else None
++            )
+             hidden_states = decoder_layer(
+                 hidden_states=hidden_states,
+                 position_embeddings=position_embeddings,
+diff --git a/src/prime_rl/transports/payload.py b/src/prime_rl/transports/payload.py
+index 063ccecc88ceec7d87d89ab6647c251207eaa5b3..322d332644aec9f7076ea0a9930f0d31e0f88b9b 100644
+--- a/src/prime_rl/transports/payload.py
++++ b/src/prime_rl/transports/payload.py
+@@ -587,6 +587,14 @@ _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+ def _fetch(url: str, attempts: int = 3) -> SampleBody | None:
+     """The body at `url`, or None if it is gone (404) or every attempt failed."""
++    endpoint = os.environ.get("PRL_RDMA_PAYLOAD_ENDPOINT")
++    if endpoint:
++        request = urllib.request.Request(endpoint, data=url.encode("utf-8"), method="POST")
++        with _opener.open(request, timeout=1800) as response:
++            body = _decoder.decode(response.read())
++        if body.routed_experts is None:
++            raise RuntimeError("RDMA sample is missing its expert routes")
++        return body
+     for attempt in range(attempts):
+         try:
+             with _opener.open(url, timeout=60) as response:
+diff --git a/src/prime_rl/transports/weights/base.py b/src/prime_rl/transports/weights/base.py
+index 633efc558ff3d9eaca4cc7df339f5010a64f820b..4d9e11f2c73ea0fa49d4729a89aa4e4e6c48d2f6 100644
+--- a/src/prime_rl/transports/weights/base.py
++++ b/src/prime_rl/transports/weights/base.py
+@@ -1,4 +1,5 @@
+ import asyncio
++import os
+ import shutil
+ import time
+ from abc import ABC, abstractmethod
+@@ -85,6 +86,13 @@ class WeightSender(ABC):
+         if self.world.is_master:
+             self._finish(step, step_dir)
+             self.logger.debug(f"Broadcasted weights for step {step} in {time.perf_counter() - start_time:.2f}s")
++        if receipts := os.environ.get("PRL_SYNC_RECEIPTS"):
++            applied = Path(receipts) / f"step_{step}"
++            deadline = time.monotonic() + self.timeout
++            while not applied.is_file():
++                if time.monotonic() >= deadline:
++                    raise TimeoutError(f"Inference has not acknowledged v{step} after RDMA transfer")
++                time.sleep(0.1)
+
+     def step_dir(self, step: int) -> Path:
+         return get_step_path(get_broadcast_dir(self.output_dir), step)
+diff --git a/src/prime_rl/transports/weights/sparse.py b/src/prime_rl/transports/weights/sparse.py
+index f588352109463b53ea194f7bd1b23764fde0edb3..c8d505fde160a740395ed250b8f70857ab1314ba 100644
+--- a/src/prime_rl/transports/weights/sparse.py
++++ b/src/prime_rl/transports/weights/sparse.py
+@@ -61,6 +61,10 @@ def trainer_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
+     keys = {id(tensor): key for key, tensor in tensors.items()}
+     for packed in get_model_packed_parameters(model):
+         param, spec = packed.parameter, packed.spec
++        if (spec.name, spec.logical_names, spec.dim) == ("gate_up_proj", ("gate_proj", "up_proj"), 1):
++            # Qwen3.5/3.6 checkpoints and the fused trainer store [expert, gate+up, input].
++            if packed.fqn.endswith(".mlp.experts.gate_up_proj") and "qwen3_5" in model.config.model_type:
++                continue
+         if isinstance(param, DTensor) and any(placement.is_shard(spec.dim) for placement in param.placements):
+             continue
+         prefix = keys[id(param)].removesuffix(spec.name)
+@@ -219,6 +223,9 @@ class SparseDeltaEncoder:
+         local_shape, global_offset = compute_local_shape_and_global_offset(
+             value.shape, value.device_mesh, value.placements
+         )
++        if value.ndim == 2 and value.shape[0] == local_shape[0] == 1:
++            # A column shard of a single-row shared-expert gate is a flat HF interval.
++            return value.to_local().detach()[:, : local_shape[1]], global_offset[1]
+         if tuple(local_shape[1:]) != tuple(value.shape[1:]) or any(global_offset[1:]):
+             raise NotImplementedError(f"Sparse weight broadcast needs dim-0 shards ({key}: {value.placements})")
+         return value.to_local().detach()[: local_shape[0]], global_offset[0] * prod(value.shape[1:])
