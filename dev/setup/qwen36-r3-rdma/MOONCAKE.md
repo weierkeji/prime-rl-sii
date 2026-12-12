@@ -115,3 +115,26 @@ Each run includes the two endpoints of the 256–512 Ki token range and 510 unif
 * `zigzag` reads two token ranges per document, eight per rank per row. When K is even, all those boundaries coincide with storage cuts. At K=3, `whole-zigzag` measures the extra traffic of rounding outward.
 * The packed reference regenerates each original document and checks its producer hashes before hashing consecutive rank slices independently of the production gather. Each rank result must match its full expected digest. The zigzag check compares each of its eight ranges with the corresponding producer hash. Timers exclude reference generation. A per-host assertion checks transferred bytes against a separate overlap calculation.
 * `manifest_bytes` is the sum of serialized placement descriptors, excluding tensors and other columns. The original and placed addresses are both included. HTTP serves this metadata again to each CP reader. `regions` counts ranges passed to Mooncake, and `batches` counts calls to its batch READ API. Read CPU seconds sum process time across ranks. Writer CPU includes synthetic data generation, hashing, encoding and staging. These measurements do not isolate allocator overhead.
+
+## Sparse weight broadcast simulation
+
+One trainer sends the same 433.6 MiB sparse update to three rollout ranks (local, fast, slow). This uses the approximate update size from the parent experiment. The [directed links and available memory](weight-topology.json) are synthetic. The weight sender in training is unchanged.
+
+```bash
+PYTHONPATH="$runtime/src" uv run --no-project --script "$experiment/weight_broadcast.py" \
+    "$experiment/weight-topology.json" --timeout 1200
+```
+
+The metric is time from the first send until the last target has the full update. Each rank has one transmit and one receive port, which may operate concurrently. A transfer occupies both participating ports for the queue delay plus latency plus serialization, rounded up to whole microseconds. Relays receive a complete chunk before forwarding. A rank reserves its buffer from the beginning of reception through its last send. The trainer holds its copy from first to last send. Overlapping chunks sum against capacity minus occupied bytes. Updates drain immediately into a separate inactive model. The budgets exclude persistent model memory. The simulation excludes planning time, application, acknowledgement, retries and contention with other jobs.
+
+* `direct` permits only trainer-to-rollout transfers. The rank-ordered P2P `binomial` tree sends from trainer to local and fast, then from local to slow. Both controls can optimize send order, pipelining and chunk size.
+* `Router.broadcast` computes a single-buffer shortest-path tree on independent links, filtering out receivers and relays without enough free space. It assumes the source buffer already exists. Shared prefixes are charged once. This gives a lower bound for the simulation with shared ports.
+* The offline CP-SAT solver chooses a tree **per chunk** and jointly schedules transfers under port and memory limits. It searches uniform chunk sizes of 56, 64, 80, 96, 128, 192 and 256 MiB, with a shorter tail. An independent replay checks dependencies, port use, peak bytes and delivery. The [results](weight-results.json) include candidate bounds and winning schedules. All feasible candidates in this run reached a zero optimality gap. Optimality applies to this model and menu only. The timeout is per candidate. Check the reported gap when rerunning.
+
+| Free staging MiB in trainer/local/fast/slow order | Direct ms | Binomial ms | Planned ms | vs binomial | vs direct | Planned chunk MiB | Planned peak MiB in the same order |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 256/256/256/256 | 3950.420 | 538.919 | 379.719 | 1.42× | 10.40× | 56 | 168/168/209.6/168 |
+| 128/96/128/64 | 4021.173 | 549.672 | 451.616 | 1.22× | 8.90× | 56 | 112/56/112/56 |
+| 64/64/64/64 | 4021.173 | 549.672 | 498.163 | 1.10× | 8.07× | 64 | 64/64/64/64 |
+
+All three algorithms send 1,300.8 MiB over the links. With 256 MiB free on each rank the trainer itself sends 1,300.8 MiB directly, 867.2 MiB in the fixed tree and 643.2 MiB in the planned schedule. In the latter schedule, local and fast each send four chunks to slow. Slow forwards four chunks to fast. The smaller budgets reduce opportunities to pipeline. The relative gains reflect bandwidth, latency and contention together. On symmetric links a fixed tree can already be optimal.

@@ -115,3 +115,32 @@ def test_four_document_crossings_and_whole_chunk_overhead(cp, multiplier):
             assert whole_bytes == sum(lengths)
         else:
             assert whole_bytes > sum(lengths)
+
+
+def test_broadcast_reserves_shared_prefix_once_and_excludes_full_relays():
+    size = 1 << 20
+    router = Router(
+        [
+            Link("t", "r", 0, 2),
+            Link("r", "a", 0, 4),
+            Link("r", "b", 0, 4),
+            Link("t", "a", 0, 1),
+            Link("t", "b", 0, 1),
+        ]
+    )
+    space = {"r": size, "a": size, "b": size}
+    tree = router.broadcast("t", ["a", "b", "r", "a"], size, free_bytes=space, now=0)
+    assert tree.paths["a"] == ("t", "r", "a")
+    assert tree.paths["b"] == ("t", "r", "b")
+    assert tree.completion_s == 0.75
+    assert tree.required_bytes == space
+    assert router.available["t", "r"] == 0.5
+    space["r"] -= 1
+    direct = router.broadcast("t", ["a", "b"], size, free_bytes=space, now=1, reserve=False)
+    assert direct.completion_s == 1
+    assert direct.required_bytes == {"a": size, "b": size}
+    with pytest.raises(BufferError):
+        router.broadcast("t", ["a", "r"], size, free_bytes=space, now=1)
+    with pytest.raises(ValueError, match="no route"):
+        router.broadcast("t", ["a", "missing"], size)
+    assert ("t", "a") not in router.available
