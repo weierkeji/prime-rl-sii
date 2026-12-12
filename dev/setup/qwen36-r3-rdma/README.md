@@ -2,6 +2,8 @@
 
 This directory reproduces the framework used by the `qwen36-35b-sync80k-r3-20-1210` run. One eight-H200 node samples with eight expert-parallel vLLM engines. A second eight-H200 node trains with EP8 and CP4. Each update consumes four groups of eight completions from one policy version. The next batch starts after all engines have applied the new version and the trainer has received the acknowledgement.
 
+See [Mooncake R3 over P2P](MOONCAKE.md) for rank-local reads, multi-site staging and the four-host CPU benchmark.
+
 ## Prepare the runtime
 
 The measured framework builds on the sparse weight implementation in [PrimeIntellect-ai/prime-rl#4085](https://github.com/PrimeIntellect-ai/prime-rl/pull/4085) at [`002983a2`](https://github.com/PrimeIntellect-ai/prime-rl/commit/002983a26bb17df41f620ce5286103b2e85a38f5). `prepare.sh` creates a detached worktree from the shared ancestor, applies the upstream patch followed by the measured Qwen, strict-sync and payload changes, and verifies the Git tree after each patch. The final framework tree is `a672b3a77af632ace6236d774a4f10f4751f434f`. In that worktree, `git diff --cached` shows the source changes against the ancestor.

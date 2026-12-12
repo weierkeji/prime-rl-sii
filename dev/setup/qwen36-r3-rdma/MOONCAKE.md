@@ -1,0 +1,79 @@
+# Mooncake R3 over P2P
+
+## Where placement happens
+
+The experiment uses the Mooncake Transfer Engine directly. In the [Python binding](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-integration/transfer_engine/transfer_engine_py.cpp#L699) a batch READ takes a peer session and address ranges. [P2PHANDSHAKE](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-transfer-engine/src/transfer_metadata.cpp#L100-L104) exchanges metadata between peers. [Store master replica allocation](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-store/src/master_service.cpp#L383-L393) applies to Store puts. It is outside the call path of these registered-memory transfers. The same separation holds in [0.3.10.post2](https://github.com/kvcache-ai/Mooncake/blob/v0.3.10.post2/mooncake-transfer-engine/src/transfer_metadata.cpp#L143-L148). Use the stock wheel.
+
+* The rollout worker's `PayloadServer.put` registers an immutable sample and publishes its descriptor only after all staging reads have completed. Each writer, relay and trainer process has a bounded pool of registered memory. The writer keeps the original for checkpointing and ordinary HTTP reads. HTTP carries descriptors and remaining columns.
+* A directed edge has serialization time in seconds equal to bytes divided by `mib_s * 2**20`. Departure is the later of arrival and the link's next available time, plus `queue_ms`. Propagation follows serialization. FIFO Dijkstra minimizes predicted arrival for each chunk. Virtual reservations are shared among concurrent calls on a writer. They describe predicted contention, with no cluster-wide telemetry. Equal paths are grouped into one batch per hop. A direct route leaves data at source. On a longer route, each intermediate pool pulls its parts and the trainer pulls from the last intermediate. Capacity exhaustion fails the put.
+* Stage-major R3 storage supports arbitrary ordered lists of layer IDs. Each stage has up to `2 * cp` logical ranges per document, with cuts at `floor(i * tokens / (2 * cp))`. The rank reads byte intersections in consumer order, including truncation and repeated padding. The recipe uses Prime's contiguous `setup_cp_params` layout. The separate `Reader(order="zigzag")` option maps aligned documents to chunks `r` and `2*cp-1-r`. Only use that option with matching token order. The transport does not change attention or implement a PP model scheduler.
+* R3 has no rank-zero relay. The existing world collective waits for all consumers before one rank per data group issues deletes. On read error, the step fails collectively before releases. A failed transfer or a lost delivery acknowledgement can leave registrations pinned. Restart the affected job processes after ambiguous transport failures. Idle scratch buffers are evictable. Checkpoints contain self-contained sample bytes. Retained stores, file-backed batches, mixed non-R3 batches and multimodal batches use the existing full-body path.
+
+## Run in training
+
+Use the [original setup](README.md) with the following preparation command in place of the default one. It verifies both upstream trees before applying the opt-in patch and copying the shared P2P modules. Install the inference extras on all roles that transfer R3. The default preparation and launches without `PRL_R3_CONFIG` keep the original transport.
+
+```bash
+PRL_PREPARE_MOONCAKE=1 bash "$experiment/prepare.sh" "$runtime"
+```
+
+Set `PRL_R3_CONFIG` to a role-local JSON file and `PRL_NODE_IP` to an address reachable by all peers. Use a trusted, isolated job network and private metadata directory. Session addresses grant access to memory. HMAC authenticates relay control messages only. The HTTP and Transfer Engine data paths require network isolation. Use a new secret for every run, shared through a protected file.
+
+```bash
+(umask 077 && head -c 32 /dev/urandom > "$private_dir/relay.key")
+```
+
+Example configuration for a slow rollout worker with two reachable staging pools follows. Assign each other producer its own site name and its outgoing edges. Addresses below are placeholders.
+
+```json
+{
+  "site": "slow", "target": "train", "cp": 4, "protocol": "tcp",
+  "capacity_mib": 32768, "engines": 8,
+  "field_targets": {"sampler_support": "train", "logprobs": "train"},
+  "secret_file": "/private/job/relay.key",
+  "peers": {"local": ["192.0.2.1", 24001], "fast": ["192.0.2.2", 24001]},
+  "links": [
+    {"src":"slow","dst":"train","latency_ms":12,"mib_s":128},
+    {"src":"slow","dst":"local","latency_ms":4,"mib_s":1100},
+    {"src":"slow","dst":"fast","latency_ms":2,"mib_s":1550},
+    {"src":"local","dst":"train","latency_ms":0.15,"mib_s":3900},
+    {"src":"fast","dst":"train","latency_ms":2,"mib_s":1024}
+  ]
+}
+```
+
+For each relay use its own `site`, `capacity_mib`, `protocol`, `engines`, `peers` and `secret_file`. Start one relay per intermediate pool with `uv run --no-sync python -m prime_rl.transports.r3p2p.runtime` before publishing. For direct-only jobs, omit peers and the secret and provide the producer-to-trainer edges. A trainer rank can use the following file.
+
+```json
+{"site":"train","protocol":"tcp","capacity_mib":4096,"cache_mib":768,"engines":1,"inflight":2}
+```
+
+`capacity_mib` is per process and limits registered bytes. Leave headroom for other columns, transient copies and trainer tensors. For PP, configure `stages` on writers as lists of routing-layer IDs in each consumer's order and optionally set `target` to a list of trainer sites in stage order. The default is one stage. The optional `field_targets` independently routes 4 MiB blocks of sampler support (including recorded head logprobs) and token logprobs. Each rank still consumes these columns in full before shifting labels. The recipe does not produce dense vocabulary logits.
+
+For the original two-host GPU launcher configure both roles and follow the README. The weight relay and native probe remain active. The final verifier checks rank receipts in the shared run directory when P2P is enabled. The generator for the two-host launcher still assumes one inference host. Additional env worker pools must be deployed separately.
+
+## Reproduce on four CPU hosts
+
+Use Python 3.12, the prepared Prime runtime and its environment dependencies on four Linux hosts. The measurements use CPU PyTorch 2.7.1, NumPy 2.5.5 and Mooncake Transfer Engine 0.3.7.post2. The inference extra in this branch requests a newer engine. Run `test_r3p2p_live.py` to check the installed wheel. Allocate 80 GiB and 20 CPU cores per host for the large run. The two forwarding hosts hold their originals and additional staged copies. Use a fresh shared directory for each case, with a new 32-byte file named `secret` for the benchmark. Set `site` to one of `local`, `fast`, `slow` and `train`, one per host. Use a routable hostname and set `R3_INTERFACE` if the receive interface differs from `eth0`.
+
+```bash
+cd "$runtime"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+gcc -O2 -shared -fPIC "$experiment/bench_tcp.c" -ldl -o /tmp/r3-tcp.so
+run_r3_cpu() {
+    uv run --no-sync env LD_PRELOAD=/tmp/r3-tcp.so R3_SOCKET_BUFFER=0 \
+        "$runtime/.venv/bin/python" "$experiment/$1" "$2" "$site" "${@:3}"
+}
+
+# Run each command on all four hosts and wait for all roles before the next case.
+run_r3_cpu calibrate_r3.py "$calibration"
+run_r3_cpu calibrate_r3.py "$shaped" --shaped
+run_r3_cpu bench_r3.py "$threaded" --samples 512 --tokens 524288 --window 150
+run_r3_cpu bench_r3.py "$processes" --samples 512 --tokens 524288 --window 150 \
+    --rank-processes --modes direct routed placed-full zigzag root
+run_r3_cpu bench_r3.py "$pipeline" --samples 24 --window 10 --overlap
+```
+
+The optional preload sets TCP_NODELAY on new TCP sockets in that process. Zero keeps kernel buffer autotuning. A positive value requests fixed receive/send buffers. The emulator adds a serialization queue per directed R3 link and propagation delay before actual TCP reads. The process test shares the queues between ranks. HTTP columns and control traffic run over the real unshaped network. These are simulated sites, with no host-wide NIC or driver changes.
+
+The benchmark generates deterministic synthetic expert IDs, encodes a `BranchSample`, calls the payload server, shuffles references after the write barrier, uses `StepBatch`, `prepare_batch`, `materialize_micro_batches` and `DataLoader._micro_batch_to_tensor`, and verifies SHA-256 on the resulting CPU tensors. All modes reuse the same published data. `direct` reads original chunks, `routed` reads placed chunks, `placed-full` reads every byte on every CP rank and then calls `shard_for_cp`. `root` uses one full reader per data group with local CPU clones of the four slices. It omits GPU scatter. `zigzag` checks aligned per-document order. EP8 describes the 2 × CP4 rank layout. The benchmark runs no expert kernels. Read timers include HTTP, materialization and hashing. They exclude staging, process initialization and the write window. Check the per-mode JSON, `summary.json` and all four `.exit` receipts. Only release results with all expected hashes, byte counts and zero live registrations.
