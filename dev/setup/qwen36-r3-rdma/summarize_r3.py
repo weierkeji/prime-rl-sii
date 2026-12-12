@@ -17,7 +17,7 @@ def summarize(folder):
     assert info["samples"] == info["micro_batches"] * info["docs_per_batch"] == 512
     assert info["docs_per_batch"] == 4 and info["micro_batches"] == 128
     assert sum(get(f"{s}.ready") for s in writers) == info["samples"]
-    assert info["storage_chunks"] == cp * info["chunks_per_cp"] * info["samples"]
+    assert info["storage_chunks"] == max(1, cp * info["chunks_per_cp"]) * info["samples"]
     expected = info["total_tokens"] * 320
     exits = {s: get(f"{s}.exit") for s in hosts + writers}
     assert all(receipt["live"] == 0 for receipt in exits.values())
@@ -40,7 +40,11 @@ def summarize(folder):
     )
     whole = sum(info.pop("whole_bytes_by_rank"))
     zigzag = sum(info.pop("zigzag_bytes_by_rank"))
-    assert (zigzag == encoded) == (info["chunks_per_cp"] % 2 == 0)
+    unchunked = info["chunks_per_cp"] == 0
+    if unchunked:
+        assert zigzag == cp * encoded
+    else:
+        assert (zigzag == encoded) == (info["chunks_per_cp"] % 2 == 0)
     if zstd:
         required = {"routed": whole, "zigzag": zigzag}
         if info["chunks_per_cp"] == 2:
@@ -60,7 +64,10 @@ def summarize(folder):
         if zstd:
             assert result["requests"]["decode_cpu"] > 0
         if name in ("routed", "whole"):
-            assert result["requests"]["regions"] == info["storage_chunks"] + info["shared_storage_chunks"]
+            if unchunked:
+                assert result["requests"]["regions"] == info["samples"] + (cp - 1) * info["micro_batches"]
+            else:
+                assert result["requests"]["regions"] == info["storage_chunks"] + info["shared_storage_chunks"]
         measurements[name] = {k: v for k, v in result.items() if k not in ("mode", "start", "finish")}
     assert sum(sum(exits[s]["bytes"].values()) for s in hosts) == sum(required.values())
     info["modes"] = measurements

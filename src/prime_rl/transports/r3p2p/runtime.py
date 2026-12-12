@@ -242,16 +242,17 @@ class Reader:
         else:
             ranges = packed_ranges(lengths, padding, self.cp, self.rank)
         sources, slices = [], []
-        compressed = False
+        frames = {}
+        expected_sizes = {}
         for doc, lo, hi in ranges:
             parts = [Region(**v) for v in manifests[doc][self.placement]]
             codec = manifests[doc].get("compression", "none")
             if codec == "none":
                 raw = select(layouts[doc], parts, self.pp, [(lo, hi)])
-                sources.extend(raw)
-                slices.extend([None] * len(raw))
+                for region in raw:
+                    slices.append((len(sources), 0, region.size))
+                    sources.append(region)
             elif codec == "zstd":
-                compressed = True
                 layout = layouts[doc]
                 chunks = {
                     (stage, i): (r, size)
@@ -263,25 +264,27 @@ class Reader:
                 }
                 for p, i, offset, size in layout.spans(self.pp, [(lo, hi)]):
                     region, expected = chunks[p, i]
-                    sources.append(region)
-                    slices.append((expected, offset, size))
+                    # A whole-document frame can cover both halves of a zigzag rank.
+                    if (doc, p, i) not in frames:
+                        frames[doc, p, i] = len(sources)
+                        expected_sizes[len(sources)] = expected
+                        sources.append(region)
+                    slices.append((frames[doc, p, i], offset, size))
             else:
                 raise ValueError("unknown R3 compression")
         buf = self.pool.read(sources)
-        if compressed:
+        if frames:
             start = time.thread_time()
             cursor = 0
-            result = []
             stream = memoryview(buf)
-            for region, part in zip(sources, slices, strict=True):
+            decoded = []
+            for index, region in enumerate(sources):
                 frame = stream[cursor : cursor + region.size]
                 cursor += region.size
-                if part is None:
-                    result.append(frame)
-                else:
-                    expected, offset, size = part
-                    result.append(memoryview(decode_frame(frame, expected))[offset : offset + size])
-            buf = b"".join(result)
+                if index in expected_sizes:
+                    frame = memoryview(decode_frame(frame, expected_sizes[index]))
+                decoded.append(frame)
+            buf = b"".join(decoded[index][offset : offset + size] for index, offset, size in slices)
             with self._lock:
                 self.decode_cpu += time.thread_time() - start
         shape = [(sum(lengths) + padding) // self.cp, len(first.stages[self.pp]), first.topk]

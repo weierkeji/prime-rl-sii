@@ -425,7 +425,7 @@ def consume(args, pool, start):
             min_tokens=min(args.lengths),
             max_tokens=max(args.lengths),
             total_tokens=sum(args.lengths),
-            chunks_per_cp=args.chunks_per_cp,
+            chunks_per_cp=0 if args.unchunked else args.chunks_per_cp,
             manifest_bytes=sum(r["metadata_bytes"] for r in values),
             compression="zstd" if args.zstd else "none",
             encoded_bytes=sum(sum(r["frame_bytes"]) for r in values) if args.zstd else sum(args.lengths) * 320,
@@ -466,8 +466,8 @@ def main(args):
             capacity_mib=65536,
             compression="zstd" if args.zstd else "none",
             engines=args.engines,
-            cp=args.cp,
-            chunks_per_cp=args.chunks_per_cp,
+            cp=1 if args.unchunked else args.cp,
+            chunks_per_cp=1 if args.unchunked else args.chunks_per_cp,
             protocol=args.protocol,
             links=list(map(asdict, LINKS)),
             secret_file=str(folder / "secret"),
@@ -529,7 +529,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--zstd", action="store_true", help="compress each R3 storage chunk with checksummed zstd level 1"
     )
+    parser.add_argument(
+        "--unchunked", action="store_true", help="one physical R3 range per document, preserving consumer CP"
+    )
     args = parser.parse_args()
+    if args.unchunked and (not args.four_docs or "whole-zigzag" in args.modes):
+        parser.error("use --four-docs and omit whole-zigzag for one range per document")
     if args.zstd and (
         not args.four_docs or not args.rank_processes or set(args.modes) - {"routed", "direct", "zigzag"}
     ):

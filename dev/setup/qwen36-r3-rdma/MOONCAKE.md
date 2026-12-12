@@ -156,7 +156,38 @@ Each run includes the two endpoints of the 256–512 Ki token range and 510 unif
 
 * At 2N, direct packed reads took 163.70 s for CP4 and 170.71 s for CP32. Placement reduced this to 33.09 and 47.24 s (4.95× and 3.61×). With identical placement, each rank pulling the full batch cost 122.58 s and 938.77 s (241.96 and 1,935.69 GiB). Rank-local reads gave 3.70× and 19.87× speedups. Neither comparison includes write time. These are separate controls with a shared optimized measurement.
 * An exact read can take longer despite saving bytes. The CP32 2N packed read took 47.24 s, versus 35.65 s reading whole chunks. Its rank CPU time was also higher. These trials do not establish a stable timing advantage of 3N over 2N. At 3N, whole-chunk zigzag reads took 47.79 s on CP4 and 42.07 s on CP32, transferring 80.65 GiB in each case. Odd multiples can straddle the two per-document ranges even on aligned inputs.
-* All ten runs required 512 original and 340 staging registrations and released all of them. Registered bytes include staged copies and vary slightly with placement. At CP32, moving from 2N to 16N multiplies descriptor size by 7.9 and increases packed regions from 36,736 to 266,109. Grouping regions by session limits the increase in batch calls. Finer cuts reduce overfetch for the whole-chunk control only. Keep 2N for aligned zigzag or exact reads unless measurements on the target cluster justify finer placement.
+* All ten runs required 512 original and 340 staging registrations and released all of them. Registered bytes include staged copies and vary slightly with placement. At CP32, moving from 2N to 16N multiplies descriptor size by 7.9 and increases packed regions from 36,736 to 266,109. Grouping regions by session limits the increase in batch calls. Finer cuts reduce overfetch for the whole-chunk control only. Use one raw range if the entire sample goes to one pool. Start with 2N when chunk-level placement is useful.
+
+### One range per sample
+
+[No-split receipts](uncut-results.json) use the same 512 documents, seed, CP/PP consumers and 128 packed rows per CP run as the multiplier sweep. The full packing SHA-256 for each CP degree matches across all runs. Three additional trainer instances resumed on different physical hosts before this control. Treat small timing differences as inconclusive. Each measurement is one trial.
+
+In the writer config, set `cp=1` and `chunks_per_cp=1` to publish a single range per stage, leaving trainer CP unchanged. Here PP=1. In the benchmark, `--unchunked` records a multiplier of zero to denote one range per document. The last two values in each data cell below give R3 GiB and read seconds. A Zstd 1 reader fetches and decodes a document at most once for the two zigzag intervals of a rank. Raw 1 reads exact byte offsets. The whole-document control rounds raw packed reads to the full document, transferring 109.11 GiB in 55.23 s at CP4 and 543.41 GiB in 201.53 s at CP32.
+
+| CP | Format and ranges | Stored GiB | Packed GiB / s | Zigzag GiB / s | Metadata MiB | Put p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | Raw 1 | 60.49 | 60.49 / 30.51 | 60.49 / 31.70 | 0.13 | 806 |
+| 4 | Raw 2N | 60.49 | 60.49 / 33.09 | 60.49 / 34.94 | 0.59 | 850 |
+| 4 | Zstd 1 | 16.70 | 30.12 / 62.21 | 66.79 / 96.93 | 0.14 | 1444 |
+| 4 | Zstd 2N | 16.70 | 18.38 / 38.92 | 16.70 / 41.24 | 0.60 | 1733 |
+| 4 | Zstd 4N | 16.70 | 17.54 / 40.35 | 16.70 / 40.67 | 1.12 | 1725 |
+| 32 | Raw 1 | 60.49 | 60.49 / 26.33 | 60.49 / 27.13 | 0.13 | 751 |
+| 32 | Raw 2N | 60.49 | 60.49 / 47.24 | 60.49 / 33.13 | 4.23 | 659 |
+| 32 | Zstd 1 | 16.70 | 150.00 / 77.44 | 534.31 / 214.63 | 0.14 | 1316 |
+| 32 | Zstd 2N | 16.71 | 18.80 / 25.18 | 16.71 / 27.14 | 4.24 | 1977 |
+| 32 | Zstd 4N | 16.73 | 17.77 / 24.68 | 16.73 / 25.62 | 8.40 | 2163 |
+
+* At CP32, splitting a whole zstd frame into 4N independent frames reduced packed read time by a factor of 3.14 and zigzag time by 8.38. The 32 ranks read 16,384 frames for Zstd 1 zigzag. Each rank needed a slice of every document and therefore decoded the whole corpus.
+* Raw 1 already reached the minimum byte count in both orders. Its CP32 commit plus packed time was 177.58 s versus 177.63 s with Zstd 4N. The latter transfers 70.6% fewer packed R3 bytes but takes more CPU and increases put p95. At CP4 the raw single range was fastest for both orders.
+* Use one raw range when a sample has a single destination and bandwidth is sufficient. Use independent frames when compressing long documents for CP. Re-evaluate the codec on actual rollout traces and account for the CPU budget before enabling it.
+
+```bash
+# Fresh shared directories, with one secret per run. Use the same settings on every role.
+run_r3_cpu bench_r3.py "$raw_one" --trainers "$trainers" --rank-processes --four-docs \
+    --unchunked --samples 512 --tokens 524288 --window 150 --modes routed whole zigzag
+run_r3_cpu bench_r3.py "$zstd_one" --trainers "$trainers" --rank-processes --four-docs \
+    --unchunked --samples 512 --tokens 524288 --window 150 --zstd --modes routed zigzag
+```
 
 ## Optional per-chunk zstd
 

@@ -95,7 +95,7 @@ def reference(plans, records, args):
     # Count intersecting ranges independently from the actual reader.
     totals, shared, split_rows = [], 0, 0
     whole_bytes, zigzag_bytes = [0] * cp, [0] * cp
-    count = args.chunks_per_cp * cp
+    count = 1 if args.unchunked else args.chunks_per_cp * cp
     for item in rows:
         total = sum(ref.num_tokens for ref in item.samples)
         totals.append(total)
@@ -109,8 +109,9 @@ def reference(plans, records, args):
                 shared += int(first != last)
                 for rank in range(first, last + 1):
                     whole_bytes[rank] += nr_bytes
-                for j in range(start * (2 * cp) // n, (stop - 1) * (2 * cp) // n + 1):
-                    zigzag_bytes[min(j, 2 * cp - 1 - j)] += nr_bytes
+                parts = range(start * (2 * cp) // n, (stop - 1) * (2 * cp) // n + 1)
+                for rank in {min(j, 2 * cp - 1 - j) for j in parts}:
+                    zigzag_bytes[rank] += nr_bytes
             base += n
         split_rows += int(shared != previous)
     return dict(

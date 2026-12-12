@@ -204,3 +204,36 @@ def test_bad_r3_frame_is_rejected():
     corrupt[-1] ^= 1
     with pytest.raises(pyzstd.ZstdError):
         decode_frame(corrupt, 256)
+
+
+def test_whole_frame_is_fetched_once_for_both_zigzag_intervals(monkeypatch):
+    from prime_rl.transports.r3p2p.runtime import Writer
+
+    monkeypatch.setenv("PRL_NODE_IP", "127.0.0.1")
+    writer = Writer(
+        dict(
+            site="source",
+            target="trainer",
+            cp=1,
+            chunks_per_cp=1,
+            capacity_mib=4,
+            compression="zstd",
+            links=[dict(src="source", dst="trainer", latency_ms=0.1, mib_s=1000)],
+        )
+    )
+    pool = Pool("trainer", "127.0.0.1", 4 << 20)
+    data = np.arange(128 * 4 * 8, dtype=np.uint8).reshape(128, 4, 8)
+    pins, manifest = writer.put(
+        SimpleNamespace(routed_experts=RoutedExperts(data.tobytes(), list(data.shape), "uint8"))
+    )
+    try:
+        assert len(manifest["placed"]) == 1
+        reader = Reader(pool, 1, 4, order="zigzag")
+        buf, shape, dtype = reader.packed([128], 0, [manifest])
+        np.testing.assert_array_equal(
+            np.frombuffer(buf, dtype).reshape(shape), np.concatenate([data[16:32], data[96:112]])
+        )
+        assert pool.bytes["source"] == manifest["placed"][0]["size"]
+    finally:
+        writer.release(pins)
+        writer.publisher.workers.shutdown()
