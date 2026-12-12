@@ -145,6 +145,7 @@ def produce(args, server, start):
                 ref=msgspec.to_builtins(ref),
                 checks=checks,
                 metadata_bytes=metadata_bytes,
+                frame_bytes=[r["size"] for r in manifest["source"]] if args.zstd else None,
                 scheduled=t,
                 begin=begin,
                 ready=ready,
@@ -160,7 +161,10 @@ def produce(args, server, start):
             time.sleep(max(0, start + t - time.time()))
             futures.append(executor.submit(put, t, i))
         keys = [f.result() for f in futures]
-    write(folder / f"{site}.writer", dict(cpu_seconds=time.process_time() - cpu_start))
+    write(
+        folder / f"{site}.writer",
+        dict(cpu_seconds=time.process_time() - cpu_start, compression_cpu=server.r3.compression_cpu),
+    )
     write(folder / f"{site}.ready", len(keys))
     for peer in SITES[:3]:
         wait(folder / f"{peer}.ready")
@@ -214,6 +218,9 @@ def run_rank(args, pool, records, mode, dp, rank, lane, items):
             del result, tensor, local
             if not args.overlap and (len(elapsed) % 16 == 0 or len(elapsed) == len(items)):
                 write(folder / f"{mode}-{dp}-{rank}-{lane}.progress", len(elapsed))
+    if args.zstd:
+        with pool.lock:
+            pool.requests["decode_cpu"] += reader.decode_cpu
     return elapsed
 
 
@@ -355,7 +362,10 @@ def consume(args, pool, start):
         seconds = time.monotonic() - begin
         expected = sum(args.lengths) * 320 // args.trainers
         required = expected * (args.cp if mode in ("full", "placed-full") else 1)
-        if mode in ("whole", "whole-zigzag"):
+        if args.zstd:
+            key = "zigzag_bytes_by_rank" if mode == "zigzag" else "whole_bytes_by_rank"
+            required = sum(stats[key][r] for r in ranks)
+        elif mode in ("whole", "whole-zigzag"):
             key = "whole_bytes_by_rank" if mode == "whole" else "zigzag_bytes_by_rank"
             required = sum(stats[key][r] for r in ranks)
         assert sum(counts.values()) == required, (dict(counts), required)
@@ -417,6 +427,8 @@ def consume(args, pool, start):
             total_tokens=sum(args.lengths),
             chunks_per_cp=args.chunks_per_cp,
             manifest_bytes=sum(r["metadata_bytes"] for r in values),
+            compression="zstd" if args.zstd else "none",
+            encoded_bytes=sum(sum(r["frame_bytes"]) for r in values) if args.zstd else sum(args.lengths) * 320,
             **stats,
             cp=args.cp,
             dp=args.dp,
@@ -452,6 +464,7 @@ def main(args):
             site=site,
             target="train",
             capacity_mib=65536,
+            compression="zstd" if args.zstd else "none",
             engines=args.engines,
             cp=args.cp,
             chunks_per_cp=args.chunks_per_cp,
@@ -513,7 +526,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reference-cache", type=Path, help="private checksum cache keyed by reference hashes and packing"
     )
+    parser.add_argument(
+        "--zstd", action="store_true", help="compress each R3 storage chunk with checksummed zstd level 1"
+    )
     args = parser.parse_args()
+    if args.zstd and (
+        not args.four_docs or not args.rank_processes or set(args.modes) - {"routed", "direct", "zigzag"}
+    ):
+        parser.error("zstd needs --four-docs --rank-processes and explicit routed/direct/zigzag modes")
     if args.four_docs and (args.overlap or args.samples % 8):
         parser.error("four-doc mode requires a write barrier and a multiple of eight samples")
     if not args.four_docs and any(m.startswith("whole") for m in args.modes):

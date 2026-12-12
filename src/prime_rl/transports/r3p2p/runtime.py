@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import threading
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -41,10 +42,42 @@ def secret(cfg):
     return Path(cfg["secret_file"]).read_bytes() if cfg.get("peers") else b""
 
 
+def compress_frames(data, ranges):
+    """One checksummed frame per logical range, concatenated into a single registration."""
+    import pyzstd
+
+    options = {pyzstd.CParameter.compressionLevel: 1, pyzstd.CParameter.checksumFlag: 1}
+    parts, encoded = [], []
+    raw = memoryview(data).cast("B")
+    cursor = 0
+    for offset, size, destination in ranges:
+        frame = pyzstd.compress(raw[offset : offset + size], options)
+        parts.append(frame)
+        encoded.append((cursor, len(frame), destination))
+        cursor += len(frame)
+    return np.frombuffer(b"".join(parts), np.uint8), encoded
+
+
+def decode_frame(frame, expected):
+    import pyzstd
+
+    if pyzstd.get_frame_info(frame).decompressed_size != expected:
+        raise ValueError("unexpected R3 frame length")
+    result = pyzstd.decompress(frame)
+    if len(result) != expected:
+        raise ValueError("incorrect R3 output size")
+    return result
+
+
 class Writer:
     def __init__(self, cfg):
         self.cp, self.target = cfg["cp"], cfg["target"]
         self.stages = cfg.get("stages")
+        self.codec = cfg.get("compression", "none")
+        if self.codec not in ("none", "zstd"):
+            raise ValueError("unknown R3 compression")
+        self.compression_cpu = 0.0
+        self._stats_lock = threading.Lock()
         self.chunks_per_cp = cfg.get("chunks_per_cp", 2)
         self.fields = cfg.get("field_targets", {})
         if set(self.fields) - {"sampler_support", "logprobs"}:
@@ -61,8 +94,16 @@ class Writer:
         array = np.frombuffer(routes.data, dtype=routes.dtype).reshape(routes.shape)
         data = array.view(np.uint8) if stages == [list(range(layers))] else layout.pack(array)
         targets = self.target if isinstance(self.target, list) else [self.target] * len(stages)
-        key, leases, original, placed = self.publisher.publish(data, blocks(layout, targets))
+        ranges = blocks(layout, targets)
+        if self.codec == "zstd":
+            start = time.thread_time()
+            data, ranges = compress_frames(data, ranges)
+            with self._stats_lock:
+                self.compression_cpu += time.thread_time() - start
+        key, leases, original, placed = self.publisher.publish(data, ranges)
         manifest = dict(layout=asdict(layout), source=list(map(asdict, original)), placed=list(map(asdict, placed)))
+        if self.codec == "zstd":
+            manifest["compression"] = self.codec
         pins = {"routed_experts": (key, leases)}
         manifest["fields"] = {}
         try:
@@ -93,7 +134,18 @@ class Writer:
 
     def _routes(self, key, manifest):
         layout = Layout(**manifest["layout"])
-        data = self.publisher.pool.live[key].view(layout.dtype).reshape(-1)
+        data = self.publisher.pool.live[key]
+        if manifest.get("compression") == "zstd":
+            frames = []
+            cursor = 0
+            for region, (_, expected, _) in zip(
+                manifest["source"], blocks(layout, [None] * len(layout.stages)), strict=True
+            ):
+                end = cursor + region["size"]
+                frames.append(decode_frame(data[cursor:end], expected))
+                cursor = end
+            data = np.frombuffer(b"".join(frames), np.uint8)
+        data = data.view(layout.dtype).reshape(-1)
         shape = [layout.tokens, layout.layers, layout.topk]
         if layout.stages == [list(range(layout.layers))]:
             return data.tobytes(), shape, layout.dtype
@@ -132,6 +184,7 @@ class Reader:
         if inflight < 1:
             raise ValueError("inflight must be positive")
         self.inflight = inflight
+        self.decode_cpu = 0.0
         self._lock = threading.Lock()
         self.read_bytes = 0
 
@@ -188,11 +241,49 @@ class Reader:
             ranges = ((doc, lo, hi) for doc, n in enumerate(lengths) for lo, hi in zigzag(n, self.cp, self.rank))
         else:
             ranges = packed_ranges(lengths, padding, self.cp, self.rank)
-        sources = []
+        sources, slices = [], []
+        compressed = False
         for doc, lo, hi in ranges:
             parts = [Region(**v) for v in manifests[doc][self.placement]]
-            sources.extend(select(layouts[doc], parts, self.pp, [(lo, hi)]))
+            codec = manifests[doc].get("compression", "none")
+            if codec == "none":
+                raw = select(layouts[doc], parts, self.pp, [(lo, hi)])
+                sources.extend(raw)
+                slices.extend([None] * len(raw))
+            elif codec == "zstd":
+                compressed = True
+                layout = layouts[doc]
+                chunks = {
+                    (stage, i): (r, size)
+                    for (stage, i, size), r in zip(
+                        ((p, i, size) for p in range(len(layout.stages)) for i, _, _, _, size in layout.chunks(p)),
+                        parts,
+                        strict=True,
+                    )
+                }
+                for p, i, offset, size in layout.spans(self.pp, [(lo, hi)]):
+                    region, expected = chunks[p, i]
+                    sources.append(region)
+                    slices.append((expected, offset, size))
+            else:
+                raise ValueError("unknown R3 compression")
         buf = self.pool.read(sources)
+        if compressed:
+            start = time.thread_time()
+            cursor = 0
+            result = []
+            stream = memoryview(buf)
+            for region, part in zip(sources, slices, strict=True):
+                frame = stream[cursor : cursor + region.size]
+                cursor += region.size
+                if part is None:
+                    result.append(frame)
+                else:
+                    expected, offset, size = part
+                    result.append(memoryview(decode_frame(frame, expected))[offset : offset + size])
+            buf = b"".join(result)
+            with self._lock:
+                self.decode_cpu += time.thread_time() - start
         shape = [(sum(lengths) + padding) // self.cp, len(first.stages[self.pp]), first.topk]
         if len(buf) != np.prod(shape) * np.dtype(first.dtype).itemsize:
             raise ValueError("R3 rank slice length mismatch")

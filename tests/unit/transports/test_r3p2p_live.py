@@ -24,11 +24,13 @@ from prime_rl.transports.r3p2p.runtime import Reader
 from prime_rl.transports.r3p2p.transport import Pool
 
 
-def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compression", ["none", "zstd"])
+def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
     host = "127.0.0.1"
     stages = [[0, 2], [1, 3]]
     cfg = dict(
         site="source",
+        compression=compression,
         target="train",
         capacity_mib=16,
         cp=4,
@@ -152,3 +154,53 @@ def test_multihop_release_and_cache_eviction():
         for service in peers.values():
             service.shutdown()
             service.server_close()
+
+
+def test_mixed_frames_and_exact_spans_with_padding(monkeypatch):
+    monkeypatch.setenv("PRL_NODE_IP", "127.0.0.1")
+    from prime_rl.transports.r3p2p.runtime import Writer
+
+    cfg = dict(
+        site="source",
+        target="trainer",
+        cp=3,
+        chunks_per_cp=3,
+        capacity_mib=4,
+        links=[dict(src="source", dst="trainer", latency_ms=0.1, mib_s=1000)],
+    )
+    writers = [Writer(dict(cfg, compression=codec)) for codec in ("none", "zstd")]
+    pool = Pool("trainer", "127.0.0.1", 4 << 20)
+    entries = []
+    original = []
+    try:
+        for writer, n in zip(writers, (9, 18), strict=True):
+            arr = np.arange(n * 2 * 3, dtype=np.uint8).reshape(n, 2, 3)
+            original.append(arr)
+            entries.append(
+                writer.put(SimpleNamespace(routed_experts=RoutedExperts(arr.tobytes(), list(arr.shape), "uint8")))
+            )
+        expected = np.concatenate([*original, original[0][:5]])
+        for rank in (0, 1):
+            reader = Reader(pool, rank, 2)
+            buf, shape, dtype = reader.packed([9, 18], 5, [m for _, m in entries])
+            np.testing.assert_array_equal(np.frombuffer(buf, dtype).reshape(shape), np.split(expected, 2)[rank])
+    finally:
+        for writer, (pins, _) in zip(writers, entries):
+            writer.release(pins)
+            writer.publisher.workers.shutdown()
+    assert pool.used == 0
+
+
+def test_bad_r3_frame_is_rejected():
+    import pyzstd
+
+    from prime_rl.transports.r3p2p.runtime import compress_frames, decode_frame
+
+    data = np.arange(256, dtype=np.uint8)
+    encoded, _ = compress_frames(data, [(0, len(data), "trainer")])
+    with pytest.raises(ValueError, match="length"):
+        decode_frame(encoded, 255)
+    corrupt = encoded.copy()
+    corrupt[-1] ^= 1
+    with pytest.raises(pyzstd.ZstdError):
+        decode_frame(corrupt, 256)

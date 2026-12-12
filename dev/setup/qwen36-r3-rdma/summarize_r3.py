@@ -23,7 +23,11 @@ def summarize(folder):
     assert all(receipt["live"] == 0 for receipt in exits.values())
     staged = sum(sum(exits[s]["bytes"].values()) for s in writers)
     registered = sum(get(f"{s}.pool")["registered_bytes"] for s in writers)
-    assert registered == expected + staged
+    zstd = info.get("compression") == "zstd"
+    encoded = info.get("encoded_bytes", expected)
+    assert registered == encoded + staged
+    if zstd:
+        info["compression_cpu_seconds"] = sum(get(f"{s}.writer")["compression_cpu"] for s in writers)
     info.pop("start")
     info.pop("tokens")
     info.update(
@@ -36,18 +40,25 @@ def summarize(folder):
     )
     whole = sum(info.pop("whole_bytes_by_rank"))
     zigzag = sum(info.pop("zigzag_bytes_by_rank"))
-    assert (zigzag == expected) == (info["chunks_per_cp"] % 2 == 0)
-    required = {"routed": expected, "zigzag": expected, "whole": whole}
-    if info["chunks_per_cp"] == 2:
-        required.update(direct=expected, **{"placed-full": cp * expected})
-    if info["chunks_per_cp"] == 3:
-        required["whole-zigzag"] = zigzag
+    assert (zigzag == encoded) == (info["chunks_per_cp"] % 2 == 0)
+    if zstd:
+        required = {"routed": whole, "zigzag": zigzag}
+        if info["chunks_per_cp"] == 2:
+            required["direct"] = whole
+    else:
+        required = {"routed": expected, "zigzag": expected, "whole": whole}
+        if info["chunks_per_cp"] == 2:
+            required.update(direct=expected, **{"placed-full": cp * expected})
+        if info["chunks_per_cp"] == 3:
+            required["whole-zigzag"] = zigzag
     measurements = {}
     for name, size in required.items():
         result = get(f"{name}.json")
         assert result["mode"] == name
         assert sum(result["read_bytes"].values()) == size
         assert result["verified"] == cp * info["micro_batches"] * (8 if "zigzag" in name else 1)
+        if zstd:
+            assert result["requests"]["decode_cpu"] > 0
         if name in ("routed", "whole"):
             assert result["requests"]["regions"] == info["storage_chunks"] + info["shared_storage_chunks"]
         measurements[name] = {k: v for k, v in result.items() if k not in ("mode", "start", "finish")}

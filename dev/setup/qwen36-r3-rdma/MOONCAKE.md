@@ -158,6 +158,26 @@ Each run includes the two endpoints of the 256–512 Ki token range and 510 unif
 * An exact read can take longer despite saving bytes. The CP32 2N packed read took 47.24 s, versus 35.65 s reading whole chunks. Its rank CPU time was also higher. These trials do not establish a stable timing advantage of 3N over 2N. At 3N, whole-chunk zigzag reads took 47.79 s on CP4 and 42.07 s on CP32, transferring 80.65 GiB in each case. Odd multiples can straddle the two per-document ranges even on aligned inputs.
 * All ten runs required 512 original and 340 staging registrations and released all of them. Registered bytes include staged copies and vary slightly with placement. At CP32, moving from 2N to 16N multiplies descriptor size by 7.9 and increases packed regions from 36,736 to 266,109. Grouping regions by session limits the increase in batch calls. Finer cuts reduce overfetch for the whole-chunk control only. Keep 2N for aligned zigzag or exact reads unless measurements on the target cluster justify finer placement.
 
+## Optional per-chunk zstd
+
+Set `"compression":"zstd"` in a producer's `PRL_R3_CONFIG`. Default `"none"` enables exact byte subranges. Readers recognize the codec in each manifest, so both representations may coexist within a batch. Compression is limited to routed experts. This uses the sparse delta codec settings in the parent experiment (pyzstd level 1 with frame checksums). The parent R3 path sent uncompressed routes.
+
+Each stage is cut in token space first. The producer concatenates independent frames into one registration, using compressed sizes for routing and registration. The trainer fetches each intersecting frame, checks its length and checksum, decompresses and selects the requested bytes. Packed boundaries can cause duplicate frame transfers. Retained checkpoint bytes are restored in original token and layer order.
+
+Repeat the variable-length procedure with the same documents and shared reference cache. Use a fresh folder for each run. The `direct` control only runs at 2N. Compare the plan digest to the corresponding uncompressed run.
+
+```bash
+for k in 2 3 4 8 16; do
+    modes=(routed zigzag)
+    if (( k == 2 )); then modes=(direct routed zigzag); fi
+    run_r3_cpu bench_r3.py "$sweep/zstd-$trainers-k-$k" --trainers "$trainers" \
+        --rank-processes --four-docs --samples 512 --tokens 524288 --window 150 \
+        --zstd --chunks-per-cp "$k" --reference-cache "$sweep/checks" --modes "${modes[@]}"
+done
+```
+
+Run `uv run --no-sync python "$experiment/bench_zstd_entropy.py"` on a CPU worker to check sensitivity to synthetic entropy. The default generator draws a uniform starting ID and assigns eight **consecutive** uint8 IDs, wrapping at 256. For a single 512K document at CP32, 2N, its 167,772,160 bytes compressed to 46,342,181 bytes. Uniformly sampling eight distinct IDs in random order instead produced 167,776,896 bytes. No compression gain can be assumed for real routing traces.
+
 ## Sparse weight broadcast simulation
 
 One trainer sends the same 433.6 MiB sparse update to three rollout ranks (local, fast, slow). This uses the approximate update size from the parent experiment. The [directed links and available memory](weight-topology.json) are synthetic. The solver runs offline. The training sync process can replay its schedule.

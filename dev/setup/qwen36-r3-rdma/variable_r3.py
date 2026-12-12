@@ -104,7 +104,7 @@ def reference(plans, records, args):
             n = ref.num_tokens
             for i in range(count):
                 start, stop = i * n // count, (i + 1) * n // count
-                nr_bytes = (stop - start) * 320
+                nr_bytes = records[ref.id]["frame_bytes"][i] if args.zstd else (stop - start) * 320
                 first, last = (base + start) // width, (base + stop - 1) // width
                 shared += int(first != last)
                 for rank in range(first, last + 1):
