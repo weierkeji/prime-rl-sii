@@ -137,6 +137,27 @@ Each run includes the two endpoints of the 256–512 Ki token range and 510 unif
 * The packed reference regenerates each original document and checks its producer hashes before hashing consecutive rank slices independently of the production gather. Each rank result must match its full expected digest. The zigzag check compares each of its eight ranges with the corresponding producer hash. Timers exclude reference generation. A per-host assertion checks transferred bytes against a separate overlap calculation.
 * `manifest_bytes` is the sum of serialized placement descriptors, excluding tensors and other columns. The original and placed addresses are both included. HTTP serves this metadata again to each CP reader. `regions` counts ranges passed to Mooncake, and `batches` counts calls to its batch READ API. Read CPU seconds sum process time across ranks. Writer CPU includes synthetic data generation, hashing, encoding and staging. These measurements do not isolate allocator overhead.
 
+### Variable-length CPU results
+
+[Aggregate measurements](variable-results.json) cover 202,971,648 tokens and 60.49 GiB of 35B-A3B R3. Each run uses 128 four-document rows. All 128 rows cross storage boundaries under packed CP. All exact reads transfer 60.49 GiB. The whole columns round outward in packed order. Region and batch counts refer to exact packed reads. Times are single trials, with different process histories and fixed mode order.
+
+| CP | Cuts | Metadata MiB | Regions | READ batches | Whole GiB | Whole s | Packed s | Zigzag s | Put p95 ms | Writer CPU s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 2N | 0.59 | 4,480 | 1,135 | 66.57 | 38.48 | 33.09 | 34.94 | 850 | 464 |
+| 4 | 3N | 0.85 | 6,528 | 1,152 | 64.54 | 38.97 | 33.79 | 36.16 | 666 | 433 |
+| 4 | 4N | 1.11 | 8,576 | 1,142 | 63.53 | 39.61 | 33.37 | 34.75 | 714 | 433 |
+| 4 | 8N | 2.15 | 16,768 | 1,328 | 62.01 | 39.41 | 34.30 | 36.34 | 726 | 431 |
+| 4 | 16N | 4.23 | 33,152 | 1,439 | 61.25 | 38.75 | 34.51 | 37.06 | 747 | 428 |
+| 32 | 2N | 4.23 | 36,736 | 6,452 | 68.04 | 35.64 | 47.24 | 33.13 | 659 | 431 |
+| 32 | 3N | 6.31 | 53,120 | 6,635 | 65.52 | 33.95 | 32.08 | 31.99 | 653 | 435 |
+| 32 | 4N | 8.39 | 69,504 | 6,939 | 64.26 | 34.23 | 32.40 | 32.66 | 670 | 435 |
+| 32 | 8N | 16.72 | 135,038 | 7,133 | 62.38 | 32.89 | 33.09 | 33.98 | 668 | 438 |
+| 32 | 16N | 33.37 | 266,109 | 7,172 | 61.43 | 33.59 | 33.53 | 34.33 | 753 | 448 |
+
+* At 2N, direct packed reads took 163.70 s for CP4 and 170.71 s for CP32. Placement reduced this to 33.09 and 47.24 s (4.95× and 3.61×). With identical placement, each rank pulling the full batch cost 122.58 s and 938.77 s (241.96 and 1,935.69 GiB). Rank-local reads gave 3.70× and 19.87× speedups. Neither comparison includes write time. These are separate controls with a shared optimized measurement.
+* An exact read can take longer despite saving bytes. The CP32 2N packed read took 47.24 s, versus 35.65 s reading whole chunks. Its rank CPU time was also higher. These trials do not establish a stable timing advantage of 3N over 2N. At 3N, whole-chunk zigzag reads took 47.79 s on CP4 and 42.07 s on CP32, transferring 80.65 GiB in each case. Odd multiples can straddle the two per-document ranges even on aligned inputs.
+* All ten runs required 512 original and 340 staging registrations and released all of them. Registered bytes include staged copies and vary slightly with placement. At CP32, moving from 2N to 16N multiplies descriptor size by 7.9 and increases packed regions from 36,736 to 266,109. Grouping regions by session limits the increase in batch calls. Finer cuts reduce overfetch for the whole-chunk control only. Keep 2N for aligned zigzag or exact reads unless measurements on the target cluster justify finer placement.
+
 ## Sparse weight broadcast simulation
 
 One trainer sends the same 433.6 MiB sparse update to three rollout ranks (local, fast, slow). This uses the approximate update size from the parent experiment. The [directed links and available memory](weight-topology.json) are synthetic. The solver runs offline. The training sync process can replay its schedule.
@@ -159,3 +180,24 @@ The metric is time from the first send until the last target has the full update
 | 64/64/64/64 | 4021.173 | 549.672 | 498.163 | 1.10× | 8.07× | 64 | 64/64/64/64 |
 
 All three algorithms send 1,300.8 MiB over the links. With 256 MiB free on each rank the trainer itself sends 1,300.8 MiB directly, 867.2 MiB in the fixed tree and 643.2 MiB in the planned schedule. In the latter schedule, local and fast each send four chunks to slow. Slow forwards four chunks to fast. The smaller budgets reduce opportunities to pipeline. The relative gains reflect bandwidth, latency and contention together. On symmetric links a fixed tree can already be optimal.
+
+## Four-host CPU integration
+
+Use one private shared directory per strategy. Set `site` to trainer, local, fast or slow on the corresponding host, and start the same strategy on all four hosts. Use the prepared runtime and a CPU PyTorch environment with Gloo. The test loads the actual weight sender base class from the runtime without importing the training package's GPU kernel registry.
+
+```bash
+cd "$runtime"
+PYTHONPATH="$runtime/src:$runtime/packages/prime-rl-configs/src" uv run --no-sync python \
+  "$experiment/bench_weights.py" "$site" "$shared_dir" --strategy broadcast --case limited --shape --repeats 3
+```
+
+The [four-host receipts](weight-tcp-results.json) use Mooncake 0.3.10.post2 with 128/96/128/64 MiB free. Each strategy bootstraps a small synthetic checkpoint, checks a synthetic 80K R3 probe and publishes v0, followed by three 433.6 MiB synthetic delta directories. Each version has a distinct tail. The trainer uses `WeightSender.broadcast` and waits for all three receipts. The CPU fixture replaces GPU decoding and application and delays the slow consumer's acknowledgment by 200 ms to check the barrier. The real sync code checks SHA-256, stages the version and publishes atomically. Each rank reports zero live registrations at exit.
+
+| Strategy | Three trainer times (s) | Median (s) |
+| --- | --- | ---: |
+| Direct fan-out | 7.914, 8.213, 7.987 | 7.987 |
+| Rank-order binomial | 4.132, 4.122, 4.650 | 4.132 |
+| One shortest-path tree per block | 4.245, 4.355, 3.944 | 4.245 |
+| Scheduled trees per chunk | 4.059, 4.215, 3.990 | 4.059 |
+
+Timing spans publication through acknowledgment, including version readiness, hashing, local file I/O and application-level link delay on top of real TCP. The scheduled median is 1.97× faster than direct and 1.018× faster than binomial. The latter timings overlap. Three updates do not establish a reliable win over the fixed tree. These timings cannot be compared directly to the simulator's wire-only makespans.
