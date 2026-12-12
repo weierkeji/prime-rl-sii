@@ -33,6 +33,7 @@ def new_pool(cfg):
         cfg.get("protocol", "tcp"),
         engines=cfg.get("engines", 1),
         cache_bytes=cfg.get("cache_mib", 0) << 20,
+        peer_protocols=cfg.get("peer_protocols"),
     )
 
 

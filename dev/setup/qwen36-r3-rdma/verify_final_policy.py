@@ -11,7 +11,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("host")
 parser.add_argument("base_port", type=int)
 parser.add_argument("replicas", type=int)
-parser.add_argument("relay_log", type=Path)
+parser.add_argument("state", type=Path)
 parser.add_argument("record", type=Path)
 args = parser.parse_args()
 target = int(os.environ.get("PRL_TARGET_STEPS", "20"))
@@ -35,32 +35,24 @@ else:
     raise TimeoutError(f"Final engine policy versions: {versions}")
 
 expected = {f"step_{i}" for i in range(target + 1)}
-while True:
-    lines = args.relay_log.read_bytes().splitlines(keepends=True)
-    events = [json.loads(line) for line in lines if line.startswith(b"{") and line.endswith(b"\n")]
-    weights = [event for event in events if event["event"] == "weight_version_rdma"]
-    if {event["version"] for event in weights} == expected:
-        break
-    if time.monotonic() >= deadline:
-        raise TimeoutError("Missing RDMA weight version acknowledgments")
-    time.sleep(1)
+weights = [json.loads((args.state / f"{name}.json").read_text()) for name in sorted(expected)]
+if {event["version"] for event in weights} != expected or any(
+    event["event"] != "weight_version_mooncake" for event in weights
+):
+    raise RuntimeError("Missing Mooncake weight version acknowledgments")
 deltas = [event for event in weights if event["version"] != "step_0"]
-if len(weights) != target + 1 or any(not re.fullmatch("[0-9a-f]{64}", e.get("expert_sha256", "")) for e in deltas):
-    raise RuntimeError("Missing eight-rank expert checksum or duplicate RDMA policy version")
-samples = [event for event in events if event["event"] == "sample_rdma"]
-p2p = bool(os.environ.get("PRL_R3_CONFIG"))
-if p2p:
-    if samples:
-        raise RuntimeError("Unexpected relay sample on the Mooncake path")
-    directory = args.relay_log.parent / "r3-receipts"
-    for step in range(1, target + 1):
-        for rank in range(8):
-            record = json.loads((directory / f"step-{step}-rank-{rank}.json").read_text())
-            if (record["step"], record["rank"], record["cp"], record["cp_rank"]) != (step, rank, 4, rank % 4):
-                raise RuntimeError("Incorrect Mooncake rank receipt")
-            if not record["rows"]:
-                raise RuntimeError("Missing Mooncake rank READs")
-            samples.extend(record["rows"])
+if any(not re.fullmatch("[0-9a-f]{64}", e.get("expert_sha256", "")) for e in deltas):
+    raise RuntimeError("Missing eight-rank expert checksum")
+samples = []
+directory = args.state / "r3-receipts"
+for step in range(1, target + 1):
+    for rank in range(8):
+        record = json.loads((directory / f"step-{step}-rank-{rank}.json").read_text())
+        if (record["step"], record["rank"], record["cp"], record["cp_rank"]) != (step, rank, 4, rank % 4):
+            raise RuntimeError("Incorrect Mooncake rank receipt")
+        if not record["rows"]:
+            raise RuntimeError("Missing Mooncake rank READs")
+        samples.extend(record["rows"])
 if not samples or any(
     e["shape"] != [e["r3_bytes"] // 320, 40, 8] or e["dtype"] != "uint8" or e["r3_bytes"] <= 0 or e["r3_bytes"] % 320
     for e in samples
@@ -69,21 +61,17 @@ if not samples or any(
 unique_samples = {e["sha256"]: e for e in samples}
 result = dict(
     complete=True,
+    transport="mooncake",
     target_steps=target,
     versions=versions,
     weight_versions=len(weights),
     verified_expert_versions=len(deltas),
     delta_bytes=sum(e["bytes"] for e in deltas),
-    sample_transfers=len(samples),
-    unique_samples=len(unique_samples),
+    rank_reads=len(samples),
+    unique_rank_slices=len(unique_samples),
     route_bytes=sum(e["r3_bytes"] for e in samples),
     unique_route_bytes=sum(e["r3_bytes"] for e in unique_samples.values()),
 )
-if p2p:
-    # The unit of a Mooncake receipt is a local, padded microbatch slice.
-    result["rank_reads"] = result.pop("sample_transfers")
-    result["unique_rank_slices"] = result.pop("unique_samples")
-    result["transport"] = "mooncake"
 if os.environ.get("PRL_POLICY_ORIGIN") == "original" and os.environ.get("PRL_EXPECTED_CONTEXT") == "83968":
     run_dir = args.record.parents[2]
     resolved = run_dir / "configs/latest/resolved"
@@ -97,14 +85,9 @@ if os.environ.get("PRL_POLICY_ORIGIN") == "original" and os.environ.get("PRL_EXP
     steps = sorted({int(i) for i in re.findall(r"\bStep (\d+) \|[^\n]*?\| Loss ", trainer_text)})
     if steps != list(range(1, target + 1)) or f"RL trainer finished at step {target}" not in trainer_text:
         raise ValueError(f"Incomplete trainer optimizer history: {steps}")
-    [baseline] = [e for e in events if e["event"] == "baseline_rdma"]
-    [probe] = [e for e in events if e["event"] == "engine_r3_probe_rdma"]
-    sender = args.relay_log.with_name("rdma.0.log")
-    [source] = [
-        e
-        for line in sender.read_text().splitlines()
-        if line.startswith("{") and line.endswith("}") and (e := json.loads(line))["event"] == "engine_r3_probe_source"
-    ]
+    baseline = json.loads((args.state / "baseline_mooncake.json").read_text())
+    probe = json.loads((args.state / "engine_r3_probe_mooncake.json").read_text())
+    source = json.loads((args.state / "engine_r3_probe_source.json").read_text())
     if (probe["shape"], probe["r3_bytes"]) != ([cap, 40, 8], cap * 320) or source["route_sha256"] != probe[
         "route_sha256"
     ]:
@@ -116,7 +99,7 @@ if os.environ.get("PRL_POLICY_ORIGIN") == "original" and os.environ.get("PRL_EXP
         completion_cap=cap,
         context_tokens=context,
         baseline_shards=baseline["shards"],
-        baseline_rdma_bytes=baseline["bytes"],
+        baseline_mooncake_bytes=baseline["bytes"],
         engine_r3_probe_bytes=probe["r3_bytes"],
         engine_r3_route_sha256=probe["route_sha256"],
         longest_training_sequence=max(e.get("longest", e["shape"][0]) for e in samples),
@@ -143,5 +126,5 @@ result.update(
 tmp = args.record.with_suffix(".tmp")
 tmp.write_text(json.dumps(result, indent=2) + "\n")
 tmp.replace(args.record)
-unit = "Mooncake rank reads" if p2p else "RDMA sample transfers"
+unit = "Mooncake rank reads"
 print(f"Verified final policy on {len(urls)} engines and {len(samples)} {unit}", flush=True)

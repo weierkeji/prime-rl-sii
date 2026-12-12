@@ -13,10 +13,10 @@ The experiment uses the Mooncake Transfer Engine directly. In the [Python bindin
 
 ## Run in training
 
-Use the [original setup](README.md) with the following preparation command in place of the default one. It verifies both upstream trees before applying the opt-in patch and copying the shared P2P modules. Install the inference extras on all roles that transfer R3. The default preparation and launches without `PRL_R3_CONFIG` keep the original transport.
+Follow the [setup](README.md). The recipe prepares the Mooncake runtime by default after checking both upstream trees. Install the inference extras on every participating host. General Prime-RL runs outside this recipe still opt in to rank-local R3 via `PRL_R3_CONFIG`.
 
 ```bash
-PRL_PREPARE_MOONCAKE=1 bash "$experiment/prepare.sh" "$runtime"
+bash "$experiment/prepare.sh" "$runtime"
 ```
 
 Set `PRL_R3_CONFIG` to a role-local JSON file and `PRL_NODE_IP` to an address reachable by all peers. Use a trusted, isolated job network and private metadata directory. Session addresses grant access to memory. HMAC authenticates relay control messages only. The HTTP and Transfer Engine data paths require network isolation. Use a new secret for every run, shared through a protected file.
@@ -52,7 +52,28 @@ For each relay use its own `site`, `capacity_mib`, `protocol`, `engines`, `peers
 
 `capacity_mib` is per process and limits registered bytes. Leave headroom for other columns, transient copies and trainer tensors. For PP, configure `stages` on writers as lists of routing-layer IDs in each consumer's order and optionally set `target` to a list of trainer sites in stage order. The default is one stage. The optional `field_targets` independently routes 4 MiB blocks of sampler support (including recorded head logprobs) and token logprobs. Each rank still consumes these columns in full before shifting labels. The recipe does not produce dense vocabulary logits.
 
-For the original two-host GPU launcher configure both roles and follow the README. The weight relay and native probe remain active. The final verifier checks rank receipts in the shared run directory when P2P is enabled. The generator for the two-host launcher still assumes one inference host. Additional env worker pools must be deployed separately.
+The [two-host launcher](README.md) checks an actual engine probe, eight rank receipts per training step, policy versions and expert checksums. It uses a dedicated sync process on each host. Additional env worker pools require separate deployment.
+
+## Weight synchronization in training
+
+The recipe's `mooncake_sync.py` bootstraps the model and transfers each completed version directory from the filesystem weight sender. The local filesystem interface for the engines stays intact. A single registered chunk can span several files. Each target receives into an unpublished directory, verifies file lengths and SHA-256 digests, and acknowledges staging. The trainer authorizes publication only after every target has verified. The target atomically renames the directory. The trainer waits for all engine versions and matching expert checksums before writing the existing applied marker. Step zero also checks decoder output and returns the initial engine layout. A failed update does not release the trainer. A failure during application can leave engines on different versions and requires job recovery.
+
+Use a private, fresh shared state directory for rendezvous, manifests and receipts. Chunk descriptors and acknowledgements use persistent HMAC-authenticated TCP control connections. File payloads use Mooncake. Restrict the network to trusted participants. The staging limit excludes local checkpoint files, model/application memory and engine overhead. Ensure the local filesystem has space for retained versions. Each transfer rank is one sync process per replica host, independent of vLLM's tensor and expert ranks.
+
+* Two hosts default to TCP with a 256 MiB staging budget per sync process. Set `PRL_MOONCAKE_PROTOCOL=rdma` on both hosts for a shared verbs fabric. This selects Mooncake's own RDMA transport for bootstrap, updates, the native probe and the generated R3 configs. Model training collectives are separate.
+* Set `PRL_WEIGHT_CONFIG` to the same JSON file on all peers for a custom topology. For each rank specify `capacity`, optional `occupied` (bytes), `protocol` and `peer_protocols`. For example, set `"protocol":"tcp","peer_protocols":{"local":"rdma"}` on trainer and `"protocol":"tcp","peer_protocols":{"trainer":"rdma"}` on local. Both endpoints must agree. Explicit R3 configs use the same keys for protocol selection and their own site IDs. A relay may receive over TCP and serve over RDMA. It registers the same buffer on both engines. Pool capacity counts the buffer once. `registration_bytes` accounts for each registration and `protocol_bytes` counts completed READs separately.
+* Standard Linux Mooncake builds auto-discover HCAs. The adapter scopes `MC_FORCE_TCP` and `MC_FORCE_HCA` to engine initialization, checks for a verbs device and Mooncake topology when requesting RDMA and rejects missing protocol endpoints. Use an RDMA-capable wheel, accessible HCAs and appropriate memlock limits. CPU validation covered real TCP and simulated verbs selection. Hardware RDMA remains unmeasured.
+* The first target is the inference host managed by `run.sh`. It needs a direct probe connection to the trainer. For each other replica, run `uv run --no-sync python "$experiment/mooncake_sync.py" rollout --site fast` (substitute its configured name) with `PRL_TRANSFER_STATE=${run_dir}.mooncake`, `PRL_NODE_IP`, `PRL_LOCAL_DIR`, `PRL_TARGET_STEPS` and the shared weight configuration. Launch its matching eight-engine EP8 pool separately after `model-ready`, using the local model and broadcast directories, the same boot map workflow, expert checks and ports 8100–8107. The recipe only provisions the primary inference service. Broadcast peers must consume identical updates and produce matching layouts.
+
+To compile an offline pipeline plan, edit the [sample topology](weight-topology.json) with the measured links and free staging budgets. Run the following command and set `PRL_WEIGHT_CONFIG` to its output. The resulting file contains both the topology and the winning schedule. OR-Tools is only needed offline.
+
+```bash
+PYTHONPATH="$runtime/src" uv run --no-project --script "$experiment/weight_broadcast.py" \
+  "$experiment/weight-topology.json" --export-case limited --timeout 1200 > "$private_dir/weights.json"
+```
+
+With a plan the sync process repeats the solved window, shortening or skipping chunks in the last window. It preserves the local event order and advances on actual READ completions. A rank holds a chunk until its final child acknowledges. Different update sizes or actual transfer costs can change optimality. Without a plan supply the selected topology object directly, with an optional `block_bytes` capped by the smallest free budget. The runtime then builds a shortest-path tree per block. Only rollout targets serve as forwarders in this runtime.
+
 
 ## Reproduce on four CPU hosts
 
@@ -118,7 +139,7 @@ Each run includes the two endpoints of the 256–512 Ki token range and 510 unif
 
 ## Sparse weight broadcast simulation
 
-One trainer sends the same 433.6 MiB sparse update to three rollout ranks (local, fast, slow). This uses the approximate update size from the parent experiment. The [directed links and available memory](weight-topology.json) are synthetic. The weight sender in training is unchanged.
+One trainer sends the same 433.6 MiB sparse update to three rollout ranks (local, fast, slow). This uses the approximate update size from the parent experiment. The [directed links and available memory](weight-topology.json) are synthetic. The solver runs offline. The training sync process can replay its schedule.
 
 ```bash
 PYTHONPATH="$runtime/src" uv run --no-project --script "$experiment/weight_broadcast.py" \

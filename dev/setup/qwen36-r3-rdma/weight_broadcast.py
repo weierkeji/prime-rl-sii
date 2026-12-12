@@ -230,6 +230,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
     parser.add_argument("--timeout", type=float, default=10, help="seconds per candidate and algorithm")
+    parser.add_argument(
+        "--export-case", help="emit a training config with this case’s best feasible broadcast schedule"
+    )
     args = parser.parse_args()
     configs = json.loads(args.config.read_text())
-    print(json.dumps({name: compare(cfg, args.timeout) for name, cfg in configs.items()}, indent=2))
+    if args.export_case:
+        cfg = configs[args.export_case]
+        best = compare(cfg, args.timeout)["broadcast"]["best"]
+        print(json.dumps(dict(cfg, plan=best), indent=2))
+    else:
+        print(json.dumps({name: compare(cfg, args.timeout) for name, cfg in configs.items()}, indent=2))

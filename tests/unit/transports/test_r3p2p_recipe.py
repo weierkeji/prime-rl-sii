@@ -21,12 +21,12 @@ def test_policy_receipts(tmp_path, monkeypatch):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     script = Path(__file__).resolve().parents[3] / "dev/setup/qwen36-r3-rdma/verify_final_policy.py"
-    relay, output = tmp_path / "relay", tmp_path / "output"
+    relay, output = tmp_path, tmp_path / "output"
     monkeypatch.setattr(sys, "argv", [str(script), "127.0.0.1", str(server.server_port), "1", str(relay), str(output)])
     monkeypatch.setenv("PRL_TARGET_STEPS", "2")
     monkeypatch.delenv("PRL_POLICY_ORIGIN", raising=False)
     weights = [
-        dict(event="weight_version_rdma", version=f"step_{i}", expert_sha256="0" * 64, bytes=16) for i in range(3)
+        dict(event="weight_version_mooncake", version=f"step_{i}", expert_sha256="0" * 64, bytes=16) for i in range(3)
     ]
     (tmp_path / "sync-batches.jsonl").write_text(
         "".join(
@@ -45,14 +45,11 @@ def test_policy_receipts(tmp_path, monkeypatch):
             record = dict(step=step, rank=rank, cp=4, cp_rank=rank % 4, rows=[row])
             (directory / f"step-{step}-rank-{rank}.json").write_text(json.dumps(record))
     try:
-        for enabled in (False, True):
-            monkeypatch.setenv("PRL_R3_CONFIG", "config" if enabled else "")
-            events = weights if enabled else [*weights, dict(event="sample_rdma", **row)]
-            relay.write_text("".join(json.dumps(item) + "\n" for item in events))
-            runpy.run_path(str(script))
-            result = json.loads(output.read_text())
-            assert result["route_bytes"] == 2240 * (16 if enabled else 1)
-            assert result["rank_reads" if enabled else "sample_transfers"] == (16 if enabled else 1)
+        for weight in weights:
+            (relay / f"{weight['version']}.json").write_text(json.dumps(weight))
+        runpy.run_path(str(script))
+        result = json.loads(output.read_text())
+        assert result["route_bytes"] == 2240 * 16 and result["rank_reads"] == 16
         (directory / "step-2-rank-7.json").unlink()
         with pytest.raises(FileNotFoundError, match="step-2-rank-7"):
             runpy.run_path(str(script))

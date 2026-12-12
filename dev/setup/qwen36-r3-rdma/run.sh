@@ -14,8 +14,8 @@ project=$(cd "$2" && pwd)
 run_dir=$(realpath -m "$3")
 export PRL_EXPERIMENT_DIR
 PRL_EXPERIMENT_DIR=$(cd "$(dirname "$0")" && pwd)
-export PRL_RELAY_STATE="${run_dir}.rdma"
-state=$PRL_RELAY_STATE
+export PRL_TRANSFER_STATE="${run_dir}.mooncake"
+state=$PRL_TRANSFER_STATE
 mkdir -p "$state"
 mkdir "$state/role-$role"
 
@@ -38,7 +38,7 @@ await_file() {
     until [[ -s $file ]]; do
         if [[ -f $state/failed.$peer ]]; then echo "Peer failed" >&2; return 1; fi
         if [[ -n $relay ]] && ! kill -0 "$relay" 2>/dev/null; then
-            tail -30 "$state/rdma.$role.log" >&2
+            echo "Mooncake synchronization exited" >&2
             return 1
         fi
         if (( SECONDS >= deadline )); then echo "Timed out waiting for $file" >&2; return 1; fi
@@ -48,6 +48,7 @@ await_file() {
 
 ip=${PRL_NODE_IP:-$(hostname -I | awk '{print $1}')}
 test -n "$ip"
+export PRL_NODE_IP="$ip"
 echo "$ip" > "$state/ip.$role.tmp"
 mv "$state/ip.$role.tmp" "$state/ip.$role"
 if (( role == 0 )); then
@@ -88,10 +89,20 @@ if (( role == 1 )); then
 fi
 cd "$project"
 export PYTHONPATH="$project/src:$project/packages/prime-rl-configs/src:$project/deps/verifiers:$project/deps/renderers${PYTHONPATH:+:$PYTHONPATH}"
-setsid env NCCL_NET=IB NCCL_NET_PLUGIN=none NCCL_IB_DISABLE=0 \
-    NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET NCCL_DEBUG_FILE="$state/rdma-nccl-$role-%p.log" \
-    uv run --no-sync python "$PRL_EXPERIMENT_DIR/rdma.py" "$role" "$infer_ip" "$train_ip" "$state/model-ready" \
-    >"$state/rdma.$role.log" 2>&1 &
+sync_role=rollout
+site=local
+if (( role == 1 )); then sync_role=trainer; site=train; fi
+export PRL_MOONCAKE_PROTOCOL=${PRL_MOONCAKE_PROTOCOL:-tcp}
+case "$PRL_MOONCAKE_PROTOCOL" in tcp|rdma) ;; *) echo "Unknown Mooncake protocol" >&2; exit 2 ;; esac
+if [[ -z ${PRL_R3_CONFIG:-} ]]; then
+    export PRL_R3_CONFIG="$PRL_LOCAL_DIR/r3.json"
+    cat > "$PRL_R3_CONFIG" <<EOF
+{"site":"$site","target":"train","cp":4,"capacity_mib":8192,"protocol":"$PRL_MOONCAKE_PROTOCOL",
+ "links":[{"src":"local","dst":"train","latency_ms":0.15,"mib_s":3900}]}
+EOF
+fi
+test -r "$PRL_R3_CONFIG"
+setsid uv run --no-sync python "$PRL_EXPERIMENT_DIR/mooncake_sync.py" "$sync_role" &
 relay=$!
 await_file "$state/model-ready"
 if (( role == 1 )); then
@@ -105,13 +116,8 @@ if (( role == 1 )); then
         if [[ -d "$run_dir/$directory" ]]; then rmdir "$run_dir/$directory"; fi
         ln -s "$PRL_LOCAL_DIR/$directory" "$run_dir/$directory"
     done
-    if [[ -n ${PRL_R3_CONFIG:-} ]]; then
-        unset PRL_RDMA_PAYLOAD_ENDPOINT
-        export PRL_R3_RECEIPTS="$state/r3-receipts"
-        mkdir "$PRL_R3_RECEIPTS"
-    else
-        export PRL_RDMA_PAYLOAD_ENDPOINT=http://127.0.0.1:19487/sample
-    fi
+    export PRL_R3_RECEIPTS="$state/r3-receipts"
+    mkdir "$PRL_R3_RECEIPTS"
     echo ready > "$state/config-ready"
 fi
 await_file "$state/config-ready"
@@ -125,10 +131,14 @@ setsid bash "$state/node.sh" &
 payload=$!
 while kill -0 "$payload" 2>/dev/null; do
     if [[ -f $state/failed.$peer ]]; then echo "Peer failed" >&2; exit 1; fi
-    if ! kill -0 "$relay" 2>/dev/null; then tail -30 "$state/rdma.$role.log" >&2; exit 1; fi
+    if [[ -n $relay ]] && ! kill -0 "$relay" 2>/dev/null; then
+        wait "$relay"
+        relay=
+    fi
     sleep 3
 done
 wait "$payload"
 payload=
+if [[ -n $relay ]]; then wait "$relay"; relay=; fi
 echo done > "$state/done.$role"
 await_file "$state/done.$peer"

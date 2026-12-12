@@ -128,7 +128,7 @@ index 80a806cd..3928de24 100644
              # Ranks that share a data rank train the same micro batches, so they must drop
              # the same ones even when only one of them failed to fetch.
 diff --git a/src/prime_rl/transports/payload.py b/src/prime_rl/transports/payload.py
-index 322d3326..43e22a20 100644
+index 322d3326..762f9d55 100644
 --- a/src/prime_rl/transports/payload.py
 +++ b/src/prime_rl/transports/payload.py
 @@ -81,6 +81,7 @@ from prime_rl.transports.batch.types import (
@@ -242,7 +242,22 @@ index 322d3326..43e22a20 100644
 
      def trained(self, trained: Trained) -> bool:
          """Whether this server retains trained arrays: only a `RolloutStore` does."""
-@@ -861,11 +903,41 @@ class Materialized:
+@@ -587,14 +629,6 @@ _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+ def _fetch(url: str, attempts: int = 3) -> SampleBody | None:
+     """The body at `url`, or None if it is gone (404) or every attempt failed."""
+-    endpoint = os.environ.get("PRL_RDMA_PAYLOAD_ENDPOINT")
+-    if endpoint:
+-        request = urllib.request.Request(endpoint, data=url.encode("utf-8"), method="POST")
+-        with _opener.open(request, timeout=1800) as response:
+-            body = _decoder.decode(response.read())
+-        if body.routed_experts is None:
+-            raise RuntimeError("RDMA sample is missing its expert routes")
+-        return body
+     for attempt in range(attempts):
+         try:
+             with _opener.open(url, timeout=60) as response:
+@@ -861,11 +895,41 @@ class Materialized:
      """The fetched samples, for `delete_payloads`."""
 
 
@@ -287,7 +302,7 @@ index 322d3326..43e22a20 100644
      built = [
          [
              build_sample(body, ref, plan) if (body := bodies[sample_url(ref)]) is not None else None
-@@ -890,6 +962,11 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
+@@ -890,6 +954,11 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
          if plan.dummy:
              micro_batch = make_dummy_batch(micro_batch)
          assert_token_arrays_aligned(micro_batch)
@@ -299,3 +314,16 @@ index 322d3326..43e22a20 100644
          result.micro_batches.append(micro_batch)
      if result.failed:
          get_logger().warning(f"Could not fetch the samples of {len(result.failed)} micro batches")
+diff --git a/src/prime_rl/transports/weights/base.py b/src/prime_rl/transports/weights/base.py
+index 4d9e11f2..ec7301fa 100644
+--- a/src/prime_rl/transports/weights/base.py
++++ b/src/prime_rl/transports/weights/base.py
+@@ -91,7 +91,7 @@ class WeightSender(ABC):
+             deadline = time.monotonic() + self.timeout
+             while not applied.is_file():
+                 if time.monotonic() >= deadline:
+-                    raise TimeoutError(f"Inference has not acknowledged v{step} after RDMA transfer")
++                    raise TimeoutError(f"Inference has not acknowledged v{step} after Mooncake transfer")
+                 time.sleep(0.1)
+
+     def step_dir(self, step: int) -> Path:

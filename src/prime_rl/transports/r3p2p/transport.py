@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import itertools
 import json
+import os
 import secrets
 import socket
 import socketserver
@@ -13,6 +14,7 @@ import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -20,7 +22,7 @@ import numpy as np
 @dataclass(frozen=True)
 class Region:
     site: str
-    session: str
+    session: str | dict[str, str]
     address: int
     size: int
 
@@ -30,23 +32,70 @@ class Region:
         return Region(self.site, self.session, self.address + offset, size)
 
 
+_init_lock = threading.Lock()
+
+
+def _engine(ip, protocol):
+    from mooncake.engine import TransferEngine
+
+    # Earlier bindings ignore the protocol argument. Auto-discovery selects RDMA
+    # if an HCA is found unless MC_FORCE_TCP is present (even if set to "0").
+    with _init_lock:
+        previous = os.environ.pop("MC_FORCE_TCP", None)
+        hca = os.environ.pop("MC_FORCE_HCA", None)
+        try:
+            if protocol == "tcp":
+                os.environ["MC_FORCE_TCP"] = "1"
+            elif not any(Path("/dev/infiniband").glob("uverbs*")):
+                raise RuntimeError("RDMA requested but no userspace verbs device is available")
+            engine = TransferEngine()
+            if protocol == "rdma":
+                os.environ["MC_FORCE_HCA"] = "1"
+                topology = json.loads(engine.get_local_topology())
+                if not any(any(groups) for groups in topology.values()):
+                    raise RuntimeError("Mooncake discovered no RDMA adapters")
+            if engine.initialize(ip, "P2PHANDSHAKE", protocol, "") != 0:
+                raise RuntimeError(f"Mooncake {protocol} initialization failed")
+            return engine
+        finally:
+            os.environ.pop("MC_FORCE_TCP", None)
+            os.environ.pop("MC_FORCE_HCA", None)
+            if hca is not None:
+                os.environ["MC_FORCE_HCA"] = hca
+            if previous is not None:
+                os.environ["MC_FORCE_TCP"] = previous
+
+
+def endpoints(session):
+    return {"tcp": session} if isinstance(session, str) else session
+
+
 class Pool:
     """Keep immutable source/staging buffers registered until all consumers acknowledge."""
 
-    def __init__(self, site, ip, capacity, protocol="tcp", before_read=None, engines=1, cache_bytes=0):
-        from mooncake.engine import TransferEngine
-
-        if engines < 1 or not 0 <= cache_bytes < capacity:
-            raise ValueError("invalid pool limits")
+    def __init__(
+        self, site, ip, capacity, protocol="tcp", before_read=None, engines=1, cache_bytes=0, peer_protocols=None
+    ):
+        self.protocol = protocol
+        self.peer_protocols = peer_protocols or {}
+        protocols = {protocol, *self.peer_protocols.values()}
+        if not protocols <= {"tcp", "rdma"} or engines < 1 or not 0 <= cache_bytes < capacity:
+            raise ValueError("invalid pool protocols or limits")
         self.engines = {}
+        self.registration_bytes = defaultdict(int)
+        self.protocol_bytes = defaultdict(int)
+        lanes = []
         for _ in range(engines):
-            engine = TransferEngine()
-            if engine.initialize(ip, "P2PHANDSHAKE", protocol, "") != 0:
-                raise RuntimeError(f"Mooncake {protocol} initialization failed")
-            self.engines[f"{ip}:{engine.get_rpc_port()}"] = engine
-        if len(self.engines) != engines:
-            raise RuntimeError("duplicate transfer endpoint")
-        self.sessions = itertools.cycle(self.engines)
+            lane = {}
+            for fabric in sorted(protocols):
+                engine = _engine(ip, fabric)
+                address = f"{ip}:{engine.get_rpc_port()}"
+                if address in self.engines:
+                    raise RuntimeError("duplicate transfer endpoint")
+                self.engines[address] = engine
+                lane[fabric] = address
+            lanes.append(lane["tcp"] if protocols == {"tcp"} else lane)
+        self.sessions = itertools.cycle(lanes)
         self.owners = {}
         self.cache_limit = cache_bytes
         self.cached = 0
@@ -74,8 +123,18 @@ class Pool:
                 self.cached -= size
                 if not group:
                     del self.free[size]
-            if self.engines[session].register_memory(region.address, region.size) != 0:
-                raise RuntimeError("Mooncake registration failed")
+            registered = []
+            try:
+                for fabric, addr in endpoints(session).items():
+                    if self.engines[addr].register_memory(region.address, region.size) != 0:
+                        raise RuntimeError(f"Mooncake {fabric} registration failed")
+                    registered.append((fabric, addr))
+                    self.registration_bytes[fabric] += region.size
+            except Exception:
+                for fabric, addr in registered:
+                    self.engines[addr].unregister_memory(region.address)
+                    self.registration_bytes[fabric] -= region.size
+                raise
             key = secrets.token_hex(16)
             self.owners[key] = session
             self.live[key] = data
@@ -88,32 +147,41 @@ class Pool:
 
     def _release(self, key):
         data = self.live[key]
-        if self.engines[self.owners[key]].unregister_memory(data.ctypes.data) != 0:
-            raise RuntimeError("Mooncake unregister failed")
+        for fabric, addr in endpoints(self.owners[key]).items():
+            if self.engines[addr].unregister_memory(data.ctypes.data) != 0:
+                raise RuntimeError("Mooncake unregister failed")
+            self.registration_bytes[fabric] -= data.nbytes
         self.used -= data.nbytes
         del self.live[key], self.owners[key]
 
     def read_into(self, target, sources):
         if any(s.size <= 0 or s.address <= 0 for s in sources):
             raise ValueError("invalid read descriptor")
-        if target.session not in self.engines or sum(s.size for s in sources) != target.size:
+        if (
+            not all(a in self.engines for a in endpoints(target.session).values())
+            or sum(s.size for s in sources) != target.size
+        ):
             raise ValueError("incorrect read target")
         groups = defaultdict(list)
         cursor = target.address
         for s in sources:
-            groups[s.site, s.session].append((cursor, s.address, s.size))
+            fabric = self.peer_protocols.get(s.site, self.protocol)
+            if fabric not in endpoints(s.session):
+                raise ValueError(f"{s.site} does not expose {fabric}")
+            groups[s.site, fabric, endpoints(s.session)[fabric]].append((cursor, s.address, s.size))
             cursor += s.size
-        for (site, session), ops in groups.items():
+        for (site, fabric, session), ops in groups.items():
             local, remote, sizes = map(list, zip(*ops))
             n = sum(sizes)
             if self.before_read:
                 self.before_read(site, self.site, n)
-            rc = self.engines[target.session].batch_transfer_sync_read(session, local, remote, sizes)
+            rc = self.engines[endpoints(target.session)[fabric]].batch_transfer_sync_read(session, local, remote, sizes)
             if rc != 0:
                 # Do not reuse either buffer after an ambiguous transport failure.
                 raise RuntimeError(f"Mooncake READ failed ({rc})")
             with self.lock:
                 self.bytes[site] += n
+                self.protocol_bytes[fabric] += n
 
     def read(self, sources):
         total = sum(s.size for s in sources)
@@ -153,7 +221,11 @@ def _send(sock, key, value):
 
 def _recv(sock, key):
     with sock.makefile("rb") as stream:
-        line = stream.readline(65536)
+        return _read_message(stream, key)
+
+
+def _read_message(stream, key):
+    line = stream.readline(65536)
     mac, body = line.rstrip(b"\n").split(b" ", 1)
     if not hmac.compare_digest(mac, hmac.digest(key, body, hashlib.sha256).hex().encode()):
         raise ValueError("invalid relay message")
