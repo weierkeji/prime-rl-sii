@@ -80,3 +80,38 @@ def test_invalid_span_or_layer_mapping():
         Layout(5, 3, 2, "uint8", 4, ((0, 1), (1,)))
     with pytest.raises(ValueError):
         Region("producer", "host", 7, 32).slice(16, 17)
+
+
+@pytest.mark.parametrize("multiplier", [2, 3, 4, 8, 16])
+@pytest.mark.parametrize("cp", [4, 32])
+def test_four_document_crossings_and_whole_chunk_overhead(cp, multiplier):
+    # The writer receives only individual documents. Shuffling and CP assignment happen later.
+    lengths = [1024, 1216, 1984, 1536]
+    docs = []
+    for n in lengths:
+        layout = Layout(n, 1, 1, "uint8", cp, ((0,),), multiplier)
+        parts = [Region("a", "s", offset, size) for offset, size, _ in blocks(layout, ["t"])]
+        assert len(parts) == multiplier * cp
+        assert sum(r.size for r in parts) == n
+        docs.append((layout, parts))
+    for order in ("packed", "zigzag"):
+        hits = [np.zeros(n, dtype=int) for n in lengths]
+        whole_bytes = 0
+        for rank in range(cp):
+            if order == "packed":
+                ranges = list(packed_ranges(lengths, 0, cp, rank))
+            else:
+                ranges = [(i, lo, hi) for i, n in enumerate(lengths) for lo, hi in zigzag(n, cp, rank)]
+            actual = 0
+            for doc, lo, hi in ranges:
+                layout, parts = docs[doc]
+                for span in select(layout, parts, 0, [(lo, hi)]):
+                    hits[doc][span.address : span.address + span.size] += 1
+                    actual += span.size
+                whole_bytes += sum(r.size for r in parts if r.address < hi and r.address + r.size > lo)
+            assert actual * cp == sum(lengths)
+        assert all(np.all(a == 1) for a in hits)
+        if order == "zigzag" and multiplier % 2 == 0:
+            assert whole_bytes == sum(lengths)
+        else:
+            assert whole_bytes > sum(lengths)

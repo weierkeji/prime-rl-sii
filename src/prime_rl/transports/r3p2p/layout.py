@@ -7,10 +7,11 @@ from dataclasses import dataclass
 import numpy as np
 
 
-def cuts(length: int, cp: int) -> list[int]:
-    if length < 0 or cp < 1:
-        raise ValueError("invalid length or CP degree")
-    return [length * i // (2 * cp) for i in range(2 * cp + 1)]
+def cuts(length: int, cp: int, multiplier: int = 2) -> list[int]:
+    if length < 0 or cp < 1 or not isinstance(multiplier, int) or multiplier < 1:
+        raise ValueError("invalid length, CP degree or chunk multiplier")
+    count = multiplier * cp
+    return [length * i // count for i in range(count + 1)]
 
 
 def zigzag(length: int, cp: int, rank: int):
@@ -48,6 +49,7 @@ class Layout:
     dtype: str
     cp: int
     stages: tuple
+    chunks_per_cp: int = 2
 
     def __post_init__(self):
         if min(self.tokens, self.layers, self.topk, self.cp) <= 0 or np.dtype(self.dtype).kind not in "iu":
@@ -59,7 +61,7 @@ class Layout:
         return len(self.stages[pp]) * self.topk * np.dtype(self.dtype).itemsize
 
     def chunks(self, pp):
-        bounds = cuts(self.tokens, self.cp)
+        bounds = cuts(self.tokens, self.cp, self.chunks_per_cp)
         offset = self.tokens * sum(self.row(i) for i in range(pp))
         for i, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
             if hi > lo:

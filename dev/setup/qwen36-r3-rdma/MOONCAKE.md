@@ -8,7 +8,7 @@ The experiment uses the Mooncake Transfer Engine directly. In the [Python bindin
 
 * The rollout worker's `PayloadServer.put` registers an immutable sample and publishes its descriptor only after all staging reads have completed. Each writer, relay and trainer process has a bounded pool of registered memory. The writer keeps the original for checkpointing and ordinary HTTP reads. HTTP carries descriptors and remaining columns.
 * A directed edge has serialization time in seconds equal to bytes divided by `mib_s * 2**20`. Departure is the later of arrival and the link's next available time, plus `queue_ms`. Propagation follows serialization. FIFO Dijkstra minimizes predicted arrival for each chunk. Virtual reservations are shared among concurrent calls on a writer. They describe predicted contention, with no cluster-wide telemetry. Equal paths are grouped into one batch per hop. A direct route leaves data at source. On a longer route, each intermediate pool pulls its parts and the trainer pulls from the last intermediate. Capacity exhaustion fails the put.
-* Stage-major R3 storage supports arbitrary ordered lists of layer IDs. Each stage has up to `2 * cp` logical ranges per document, with cuts at `floor(i * tokens / (2 * cp))`. The rank reads byte intersections in consumer order, including truncation and repeated padding. The recipe uses Prime's contiguous `setup_cp_params` layout. The separate `Reader(order="zigzag")` option maps aligned documents to chunks `r` and `2*cp-1-r`. Only use that option with matching token order. The transport does not change attention or implement a PP model scheduler.
+* Stage-major R3 storage supports arbitrary ordered lists of layer IDs. For a writer configured with `cp=N` and `chunks_per_cp=K` (default 2), each stage has up to K × N logical ranges per document. Cut i is at `floor(i * tokens / (K * N))`. This stores no rank assignment. A consumer can use a different CP degree. The rank reads byte intersections in consumer order, including truncation and repeated padding. The recipe uses Prime's contiguous `setup_cp_params` layout. The separate `Reader(order="zigzag")` option maps aligned documents to chunks `r` and `2*cp-1-r`. Only use that option with matching token order. The transport does not change attention or implement a PP model scheduler.
 * R3 has no rank-zero relay. The existing world collective waits for all consumers before one rank per data group issues deletes. On read error, the step fails collectively before releases. A failed transfer or a lost delivery acknowledgement can leave registrations pinned. Restart the affected job processes after ambiguous transport failures. Idle scratch buffers are evictable. Checkpoints contain self-contained sample bytes. Retained stores, file-backed batches, mixed non-R3 batches and multimodal batches use the existing full-body path.
 
 ## Run in training
@@ -90,3 +90,28 @@ run_r3_cpu bench_r3.py "$cp32" --trainers 4 --rank-processes \
 ```
 
 Each trainer gets a fixed quarter of each trainer-site link's bandwidth and the same propagation delay. Each host shares its allowance across all eight ranks and their concurrent reads. The first host uses a shared start barrier per mode and measures from the earliest start to the last completion across hosts. Use synchronized clocks and check `start_skew_ms`. The four trainer pools hold distinct rank ranges 0–7, 8–15, 16–23 and 24–31. For a 512K-token sample, each rank consumes two 2.5 MiB ranges. All 32 ranks together check 32,768 chunk hashes per mode. The full control pulls 2,560 GiB, with 640 GiB per trainer. Each chunked mode pulls 80 GiB, with 20 GiB per trainer. These are R3 bytes only. The other HTTP columns are still duplicated across CP ranks.
+
+## Variable-length packing and storage granularity
+
+The rollout worker publishes each sample independently, before the trainer shuffles references. The writer only needs the desired number of logical pieces. The trainer determines the mapping to CP ranks **after packing**. There is one registration for the original R3 tensor per sample, plus staging buffers grouped by route. A chunk is an address range. No R3 files or Store objects are created per chunk. Smaller chunks can still cost descriptor bytes, routing decisions and Transfer Engine operations. The two halves read per document by zigzag are defined by the consumer CP degree regardless of storage granularity.
+
+Use seven hosts for CP32 or four for CP4. Supply a new shared run directory and secret for each case. The same private reference cache may be reused across cases. It holds expected digests keyed by ordered IDs, lengths and the producer checksums, independent of the storage multiplier.
+
+```bash
+# Set trainers=1 for CP4 or trainers=4 for CP32. Run on every role.
+for k in 2 3 4 8 16; do
+    modes=(routed whole zigzag)
+    if (( k == 2 )); then modes=(direct routed whole zigzag placed-full); fi
+    if (( k == 3 )); then modes+=(whole-zigzag); fi
+    run_r3_cpu bench_r3.py "$sweep/cp-$trainers-k-$k" --trainers "$trainers" \
+        --rank-processes --four-docs --samples 512 --tokens 524288 --window 150 \
+        --chunks-per-cp "$k" --reference-cache "$sweep/checks" --modes "${modes[@]}"
+done
+```
+
+Each run includes the two endpoints of the 256–512 Ki token range and 510 uniform draws on a 64-token grid (seed 2026). This keeps each document compatible with the CP32 zigzag token order. Independent tests exercise ragged truncation and padding. To enforce exactly 128 four-sample rows, call the real `prepare_batch` on each group of four shuffled references with room for four maximum-length documents, then use the trainer's `balanced_partition` to distribute the rows. A single unconstrained first-fit packing call could produce other row sizes. The original 80K training recipe is unchanged.
+
+* `routed` uses the production reader for exact subranges in contiguous packed order. Two ranks may touch the same storage chunk without transferring the same bytes. `whole` rounds each interval outward to storage boundaries and discards excess bytes on the trainer. This benchmark-only control quantifies overfetch.
+* `zigzag` reads two token ranges per document, eight per rank per row. When K is even, all those boundaries coincide with storage cuts. At K=3, `whole-zigzag` measures the extra traffic of rounding outward.
+* The packed reference regenerates each original document and checks its producer hashes before hashing consecutive rank slices independently of the production gather. Each rank result must match its full expected digest. The zigzag check compares each of its eight ranges with the corresponding producer hash. Timers exclude reference generation. A per-host assertion checks transferred bytes against a separate overlap calculation.
+* `manifest_bytes` is the sum of serialized placement descriptors, excluding tensors and other columns. The original and placed addresses are both included. HTTP serves this metadata again to each CP reader. `regions` counts ranges passed to Mooncake, and `batches` counts calls to its batch READ API. Read CPU seconds sum process time across ranks. Writer CPU includes synthetic data generation, hashing, encoding and staging. These measurements do not isolate allocator overhead.

@@ -44,6 +44,7 @@ class Writer:
     def __init__(self, cfg):
         self.cp, self.target = cfg["cp"], cfg["target"]
         self.stages = cfg.get("stages")
+        self.chunks_per_cp = cfg.get("chunks_per_cp", 2)
         self.fields = cfg.get("field_targets", {})
         if set(self.fields) - {"sampler_support", "logprobs"}:
             raise ValueError("only immutable sampling fields can be offloaded")
@@ -55,7 +56,7 @@ class Writer:
         routes = body.routed_experts
         n, layers, k = routes.shape
         stages = self.stages or [list(range(layers))]
-        layout = Layout(n, layers, k, routes.dtype, self.cp, stages)
+        layout = Layout(n, layers, k, routes.dtype, self.cp, stages, self.chunks_per_cp)
         array = np.frombuffer(routes.data, dtype=routes.dtype).reshape(routes.shape)
         data = array.view(np.uint8) if stages == [list(range(layers))] else layout.pack(array)
         targets = self.target if isinstance(self.target, list) else [self.target] * len(stages)

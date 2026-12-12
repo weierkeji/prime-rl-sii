@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import msgspec
 import numpy as np
+import variable_r3 as variable
 
 from prime_rl.orchestrator.trajectories import BranchSample
 from prime_rl.trainer.rl.data import DataLoader
@@ -90,9 +91,7 @@ def wait(path):
 
 def sample(i, n, cp):
     # Synthetic routes with eight distinct expert IDs per token and layer.
-    rng = np.random.default_rng(4085 + i)
-    offsets = rng.integers(0, 256, (n, 40, 1), dtype=np.uint8)
-    routes = offsets + np.arange(8, dtype=np.uint8)
+    routes = variable.routes(i, n)
     flags = np.ones(n, dtype=np.bool_)
     branch = SimpleNamespace(routed_experts=routes, sampler_support=None)
     record = BranchSample(
@@ -118,15 +117,18 @@ def produce(args, server, start):
 
     def put(t, i):
         begin = time.time()
-        (body, summary), checks = sample(i, args.tokens, args.cp)
+        n = args.lengths[i]
+        (body, summary), checks = sample(i, n, args.cp)
         key = f"sample-{i}"
         ready = time.time()
         server.put(key, msgspec.msgpack.encode(body))
         end = time.time()
+        manifest = server.registrations[key][1]
+        metadata_bytes = len(msgspec.msgpack.encode(manifest))
         ref = SampleRef(
             server.url,
             key,
-            args.tokens,
+            n,
             "math",
             key,
             0,
@@ -139,17 +141,31 @@ def produce(args, server, start):
         )
         write(
             folder / f"s{i}.json",
-            dict(ref=msgspec.to_builtins(ref), checks=checks, scheduled=t, begin=begin, ready=ready, end=end),
+            dict(
+                ref=msgspec.to_builtins(ref),
+                checks=checks,
+                metadata_bytes=metadata_bytes,
+                scheduled=t,
+                begin=begin,
+                ready=ready,
+                end=end,
+            ),
         )
         return key
 
+    cpu_start = time.process_time()
     with cf.ThreadPoolExecutor(4) as executor:
         futures = []
         for t, i in sorted(jobs):
             time.sleep(max(0, start + t - time.time()))
             futures.append(executor.submit(put, t, i))
         keys = [f.result() for f in futures]
+    write(folder / f"{site}.writer", dict(cpu_seconds=time.process_time() - cpu_start))
     write(folder / f"{site}.ready", len(keys))
+    for peer in SITES[:3]:
+        wait(folder / f"{peer}.ready")
+    pool = server.r3.publisher.pool
+    write(folder / f"{site}.pool", dict(registrations=len(pool.live), registered_bytes=pool.used))
     wait(folder / "done")
     for key in keys:
         server.delete(key)
@@ -159,12 +175,15 @@ def produce(args, server, start):
 def run_rank(args, pool, records, mode, dp, rank, lane, items):
     folder = args.folder
     full = mode in ("full", "placed-full", "root")
-    reader = Reader(
+    whole = mode in ("whole", "whole-zigzag")
+    zigzag = mode in ("zigzag", "whole-zigzag")
+    reader_cls = variable.WholeChunks if whole else Reader
+    reader = reader_cls(
         pool,
         0 if full else rank,
         1 if full else args.cp,
-        order="zigzag" if mode == "zigzag" else "packed",
-        placement="placed" if mode in ("routed", "zigzag", "placed-full") else "source",
+        order="zigzag" if zigzag else "packed",
+        placement="source" if mode in ("direct", "root", "full") else "placed",
     )
     elapsed = []
     with cf.ThreadPoolExecutor(1) as fetcher:
@@ -173,16 +192,26 @@ def run_rank(args, pool, records, mode, dp, rank, lane, items):
             result = materialize_micro_batches([item], fetcher, reader)
             assert not result.failed and not result.unbuildable
             tensor = DataLoader._micro_batch_to_tensor(None, result.micro_batches[0])["routed_experts"]
-            ref = item.samples[0]
+            width = sum(ref.num_tokens for ref in item.samples) // args.cp
             for r in range(args.cp) if mode == "root" else [rank]:
                 local = shard_for_cp(tensor, r, args.cp) if full else tensor
-                assert tuple(local.shape) == (1, args.tokens // args.cp, 40, 8)
-                pair = (r, 2 * args.cp - 1 - r) if mode == "zigzag" else (2 * r, 2 * r + 1)
-                for chunk, j in zip(local.chunk(2, dim=1), pair, strict=True):
-                    if digest(chunk.numpy()) != records[ref.id]["checks"][j]:
-                        raise ValueError(f"bad data on dp={dp} cp={r} {ref.id} chunk={j}")
+                assert tuple(local.shape) == (1, width, 40, 8)
+                if args.four_docs and not zigzag:
+                    expected = records[item.samples[0].id]["packed_sha"][r]
+                    if digest(local.numpy()) != expected:
+                        raise ValueError(f"bad packed output on dp={dp} cp={r}")
+                else:
+                    offset = 0
+                    pair = (r, 2 * args.cp - 1 - r) if zigzag else (2 * r, 2 * r + 1)
+                    for ref in item.samples:
+                        size = ref.num_tokens // (2 * args.cp)
+                        for j in pair:
+                            if digest(local[0, offset : offset + size].numpy()) != records[ref.id]["checks"][j]:
+                                raise ValueError(f"bad data on dp={dp} cp={r} {ref.id} chunk={j}")
+                            offset += size
+                    assert offset == width
                 elapsed.append(time.monotonic() - ts)
-            del result, tensor, local, chunk
+            del result, tensor, local
             if not args.overlap and (len(elapsed) % 16 == 0 or len(elapsed) == len(items)):
                 write(folder / f"{mode}-{dp}-{rank}-{lane}.progress", len(elapsed))
     return elapsed
@@ -192,7 +221,7 @@ def init_rank(args, shared, ready):
     global rank_pool, rank_barrier
     rank_barrier = ready
     ip = socket.gethostbyname(socket.gethostname())
-    rank_pool = Pool(
+    rank_pool = variable.MeasuredPool(
         "train",
         ip,
         4 << 30,
@@ -210,6 +239,8 @@ def warm_rank(_):
 
 def read_process(args, records, mode, dp, rank, items):
     before = Counter(rank_pool.bytes)
+    rank_pool.requests.clear()
+    cpu_start = time.process_time()
     with cf.ThreadPoolExecutor(args.inflight) as executor:
         jobs = [
             executor.submit(run_rank, args, rank_pool, records, mode, dp, rank, lane, items[lane :: args.inflight])
@@ -219,7 +250,8 @@ def read_process(args, records, mode, dp, rank, items):
     counts = Counter(rank_pool.bytes) - before
     rank_pool.drain()
     assert not rank_pool.used
-    return times, counts, os.getpid()
+    rank_pool.requests["cpu_seconds"] = time.process_time() - cpu_start
+    return times, counts, os.getpid(), rank_pool.requests.copy()
 
 
 def consume(args, pool, start):
@@ -239,6 +271,8 @@ def consume(args, pool, start):
         return ref
 
     def plan(refs):
+        if args.four_docs:
+            return variable.plan_groups(refs, args)
         batch = StepBatch(samples=refs, trained_version=0, min_version=0)
         plans = prepare_batch(
             batch.samples,
@@ -256,6 +290,9 @@ def consume(args, pool, start):
     if not args.overlap:
         plans = plan([load(i) for i in ids])
 
+    stats = variable.reference(plans, records, args) if args.four_docs else {}
+    if args.four_docs:
+        write(folder / f"{args.site}.packing", stats)
     processes = None
     if args.rank_processes:
         ctx = mp.get_context("spawn")
@@ -277,6 +314,7 @@ def consume(args, pool, start):
                 write(folder / f"{mode}.start", time.time() + 1)
             target = wait(folder / f"{mode}.start")
             time.sleep(max(0, target - time.time()))
+        requests = Counter()
         before = Counter(pool.bytes)
         rx_path = Path("/sys/class/net") / os.getenv("R3_INTERFACE", "eth0") / "statistics/rx_bytes"
         rx_start = int(rx_path.read_text())
@@ -298,9 +336,10 @@ def consume(args, pool, start):
                 for r in ([0] if mode == "root" else ranks)
             ]
             results = [job.result() for job in jobs]
-            assert len({pid for _, _, pid in results}) == len(jobs)
-            times = [t for ts, _, _ in results for t in ts]
-            counts = sum((c for _, c, _ in results), Counter())
+            assert len({pid for _, _, pid, _ in results}) == len(jobs)
+            times = [t for ts, _, _, _ in results for t in ts]
+            counts = sum((c for _, c, _, _ in results), Counter())
+            requests = sum((r for _, _, _, r in results), Counter())
             for site, size in counts.items():
                 pool.bytes[site] += size
         else:
@@ -314,15 +353,21 @@ def consume(args, pool, start):
                 times = [t for j in jobs for t in j.result()]
             counts = Counter(pool.bytes) - before
         seconds = time.monotonic() - begin
-        expected = args.samples * args.tokens * 320 // args.trainers
-        assert sum(counts.values()) == expected * (args.cp if mode in ("full", "placed-full") else 1)
-        assert len(times) == args.samples * args.cp // args.trainers
+        expected = sum(args.lengths) * 320 // args.trainers
+        required = expected * (args.cp if mode in ("full", "placed-full") else 1)
+        if mode in ("whole", "whole-zigzag"):
+            key = "whole_bytes_by_rank" if mode == "whole" else "zigzag_bytes_by_rank"
+            required = sum(stats[key][r] for r in ranks)
+        assert sum(counts.values()) == required, (dict(counts), required)
+        assert len(times) == args.samples // (4 if args.four_docs else 1) * args.cp // args.trainers
+        checks = (8 if "zigzag" in mode else 1) if args.four_docs else 2
         result = dict(
             mode=mode,
+            requests=dict(requests),
             rx_bytes=int(rx_path.read_text()) - rx_start,
             seconds=seconds,
             read_bytes=dict(counts),
-            verified=len(times) * 2,
+            verified=len(times) * checks,
             gib_s=expected / (2**30 * seconds),
             start=wall,
             finish=time.time(),
@@ -343,6 +388,7 @@ def consume(args, pool, start):
                     read_bytes=dict(total),
                     rx_bytes=sum(r["rx_bytes"] for r in group),
                     verified=sum(r["verified"] for r in group),
+                    requests=dict(sum((Counter(r["requests"]) for r in group), Counter())),
                     gib_s=expected * args.trainers / (2**30 * (end - begin)),
                     host_seconds=[r["seconds"] for r in group],
                     start_skew_ms=(max(r["start"] for r in group) - begin) * 1000,
@@ -365,7 +411,13 @@ def consume(args, pool, start):
         dict(
             start=start,
             samples=len(values),
-            tokens=args.tokens,
+            tokens=None if args.four_docs else args.tokens,
+            min_tokens=min(args.lengths),
+            max_tokens=max(args.lengths),
+            total_tokens=sum(args.lengths),
+            chunks_per_cp=args.chunks_per_cp,
+            manifest_bytes=sum(r["metadata_bytes"] for r in values),
+            **stats,
             cp=args.cp,
             dp=args.dp,
             pp=1,
@@ -387,6 +439,7 @@ def main(args):
     sites = SITES[: 3 + args.trainers]
     if args.samples < 4 or args.samples % args.dp or args.tokens % (2 * args.cp):
         raise ValueError("need samples divisible by DP and sequence length divisible by 2*CP")
+    args.lengths = variable.lengths(args.samples, args.tokens) if args.four_docs else [args.tokens] * args.samples
     rng = random.Random(42)
     args.schedule = [rng.random() * args.window for _ in range(args.samples)]
     ip = socket.gethostbyname(socket.gethostname())
@@ -401,6 +454,7 @@ def main(args):
             capacity_mib=65536,
             engines=args.engines,
             cp=args.cp,
+            chunks_per_cp=args.chunks_per_cp,
             protocol=args.protocol,
             links=list(map(asdict, LINKS)),
             secret_file=str(folder / "secret"),
@@ -448,13 +502,22 @@ if __name__ == "__main__":
         "--modes",
         nargs="+",
         default=["routed", "direct", "placed-full", "root"],
-        choices=["routed", "direct", "root", "full", "zigzag", "placed-full"],
+        choices=["routed", "direct", "root", "full", "zigzag", "placed-full", "whole", "whole-zigzag"],
     )
     parser.add_argument("--overlap", action="store_true")
     parser.add_argument(
         "--rank-processes", action="store_true", help="one CPU process per rank after the write barrier"
     )
+    parser.add_argument("--four-docs", action="store_true", help="pack four unequal documents per microbatch")
+    parser.add_argument("--chunks-per-cp", type=int, choices=[2, 3, 4, 8, 16], default=2)
+    parser.add_argument(
+        "--reference-cache", type=Path, help="private checksum cache keyed by reference hashes and packing"
+    )
     args = parser.parse_args()
+    if args.four_docs and (args.overlap or args.samples % 8):
+        parser.error("four-doc mode requires a write barrier and a multiple of eight samples")
+    if not args.four_docs and any(m.startswith("whole") for m in args.modes):
+        parser.error("whole-chunk controls require --four-docs")
     if args.site not in SITES[: 3 + args.trainers]:
         parser.error("trainer number exceeds requested host count")
     if args.trainers == 4 and (not args.rank_processes or "root" in args.modes):
