@@ -1,4 +1,4 @@
-"""Four CPU roles on four hosts. Shared directory holds metadata only."""
+"""Three rollout hosts and one or four CPU trainer hosts. Shared directory holds metadata only."""
 
 from __future__ import annotations
 
@@ -29,7 +29,8 @@ from prime_rl.transports.r3p2p.runtime import Reader
 from prime_rl.transports.r3p2p.transport import Pool, relay
 from prime_rl.utils.cp import shard_for_cp
 
-SITES = ("local", "fast", "slow", "train")
+SITES = ("local", "fast", "slow", "train", "train1", "train2", "train3")
+LOCAL_RANKS = 8
 # One-way propagation delay in ms, aggregate payload rate in MiB/s.
 LINKS = [
     Link("local", "train", 0.15, 3900),
@@ -43,9 +44,10 @@ LINKS = [
 class Shaper:
     """One aggregate serialization queue per directed link, shared across reader threads."""
 
-    def __init__(self, shared=None):
+    def __init__(self, shared=None, trainers=1):
         self.router = Router(LINKS)
         self.shared = shared
+        self.trainers = trainers
 
     def __call__(self, src, dst, size):
         edge = self.router.edges[src][dst]
@@ -53,7 +55,8 @@ class Shaper:
             # One aggregate budget across all rank processes, never a budget per rank.
             index = LINKS.index(edge)
             with self.shared.get_lock():
-                free, eta = edge.finish(time.monotonic(), self.shared[index], size)
+                # Equal bandwidth shares on the four hosts in the same trainer site.
+                free, eta = edge.finish(time.monotonic(), self.shared[index], size * self.trainers)
                 self.shared[index] = free
             time.sleep(max(0, eta - time.monotonic()))
             return
@@ -85,11 +88,7 @@ def wait(path):
     return json.loads(path.read_text())
 
 
-CP = 4
-DP = 2
-
-
-def sample(i, n):
+def sample(i, n, cp):
     # Synthetic routes with eight distinct expert IDs per token and layer.
     rng = np.random.default_rng(4085 + i)
     offsets = rng.integers(0, 256, (n, 40, 1), dtype=np.uint8)
@@ -110,7 +109,7 @@ def sample(i, n):
         None,
         None,
     )
-    return encode_sample(record), [digest(x) for x in np.split(routes, 2 * CP)]
+    return encode_sample(record), [digest(x) for x in np.split(routes, 2 * cp)]
 
 
 def produce(args, server, start):
@@ -119,7 +118,7 @@ def produce(args, server, start):
 
     def put(t, i):
         begin = time.time()
-        (body, summary), checks = sample(i, args.tokens)
+        (body, summary), checks = sample(i, args.tokens, args.cp)
         key = f"sample-{i}"
         ready = time.time()
         server.put(key, msgspec.msgpack.encode(body))
@@ -163,7 +162,7 @@ def run_rank(args, pool, records, mode, dp, rank, lane, items):
     reader = Reader(
         pool,
         0 if full else rank,
-        1 if full else CP,
+        1 if full else args.cp,
         order="zigzag" if mode == "zigzag" else "packed",
         placement="placed" if mode in ("routed", "zigzag", "placed-full") else "source",
     )
@@ -175,10 +174,10 @@ def run_rank(args, pool, records, mode, dp, rank, lane, items):
             assert not result.failed and not result.unbuildable
             tensor = DataLoader._micro_batch_to_tensor(None, result.micro_batches[0])["routed_experts"]
             ref = item.samples[0]
-            for r in range(CP) if mode == "root" else [rank]:
-                local = shard_for_cp(tensor, r, CP) if full else tensor
-                assert tuple(local.shape) == (1, args.tokens // CP, 40, 8)
-                pair = (r, 2 * CP - 1 - r) if mode == "zigzag" else (2 * r, 2 * r + 1)
+            for r in range(args.cp) if mode == "root" else [rank]:
+                local = shard_for_cp(tensor, r, args.cp) if full else tensor
+                assert tuple(local.shape) == (1, args.tokens // args.cp, 40, 8)
+                pair = (r, 2 * args.cp - 1 - r) if mode == "zigzag" else (2 * r, 2 * r + 1)
                 for chunk, j in zip(local.chunk(2, dim=1), pair, strict=True):
                     if digest(chunk.numpy()) != records[ref.id]["checks"][j]:
                         raise ValueError(f"bad data on dp={dp} cp={r} {ref.id} chunk={j}")
@@ -198,8 +197,8 @@ def init_rank(args, shared, ready):
         ip,
         4 << 30,
         args.protocol,
-        Shaper(shared),
-        engines=max(1, args.engines // (DP * CP)),
+        Shaper(shared, args.trainers),
+        engines=max(1, args.engines // LOCAL_RANKS),
         cache_bytes=768 << 20,
     )
 
@@ -244,11 +243,11 @@ def consume(args, pool, start):
         plans = prepare_batch(
             batch.samples,
             args.tokens,
-            DP,
+            args.dp,
             sum,
             trained_version=batch.trained_version,
             min_version=batch.min_version,
-            pad_to_multiple_of=2 * CP,
+            pad_to_multiple_of=2 * args.cp,
         )
         if sorted(p.samples[0].id for group in plans for p in group) != sorted(r.id for r in refs):
             raise ValueError("unexpected dummy or duplicate samples")
@@ -262,11 +261,22 @@ def consume(args, pool, start):
         ctx = mp.get_context("spawn")
         shared = ctx.Array("d", len(LINKS))
         processes = cf.ProcessPoolExecutor(
-            DP * CP, mp_context=ctx, initializer=init_rank, initargs=(args, shared, ctx.Barrier(DP * CP))
+            LOCAL_RANKS, mp_context=ctx, initializer=init_rank, initargs=(args, shared, ctx.Barrier(LOCAL_RANKS))
         )
-        assert len(set(processes.map(warm_rank, range(DP * CP)))) == DP * CP
+        assert len(set(processes.map(warm_rank, range(LOCAL_RANKS)))) == LOCAL_RANKS
 
     def measure(mode):
+        ranks = range(args.cp)
+        if args.trainers > 1:
+            node = SITES.index(args.site) - 3
+            ranks = range(node * LOCAL_RANKS, (node + 1) * LOCAL_RANKS)
+            write(folder / f"{mode}-{args.site}.ready", True)
+            for site in SITES[3:]:
+                wait(folder / f"{mode}-{site}.ready")
+            if node == 0:
+                write(folder / f"{mode}.start", time.time() + 1)
+            target = wait(folder / f"{mode}.start")
+            time.sleep(max(0, target - time.time()))
         before = Counter(pool.bytes)
         rx_path = Path("/sys/class/net") / os.getenv("R3_INTERFACE", "eth0") / "statistics/rx_bytes"
         rx_start = int(rx_path.read_text())
@@ -277,7 +287,7 @@ def consume(args, pool, start):
             return [
                 executor.submit(run_rank, args, pool, records, mode, dp, r, lane, g[lane :: args.inflight])
                 for dp, g in enumerate(groups)
-                for r in range(1 if mode == "root" else CP)
+                for r in ([0] if mode == "root" else ranks)
                 for lane in range(min(len(g), args.inflight))
             ]
 
@@ -285,7 +295,7 @@ def consume(args, pool, start):
             jobs = [
                 processes.submit(read_process, args, records, mode, dp, r, g)
                 for dp, g in enumerate(plans)
-                for r in range(1 if mode == "root" else CP)
+                for r in ([0] if mode == "root" else ranks)
             ]
             results = [job.result() for job in jobs]
             assert len({pid for _, _, pid in results}) == len(jobs)
@@ -294,19 +304,19 @@ def consume(args, pool, start):
             for site, size in counts.items():
                 pool.bytes[site] += size
         else:
-            with cf.ThreadPoolExecutor(DP * CP * args.inflight) as executor:
+            with cf.ThreadPoolExecutor(LOCAL_RANKS * args.inflight) as executor:
                 if args.overlap:
                     jobs = []
-                    for i in range(0, len(ids), DP):
-                        jobs.extend(submit(executor, plan([load(j) for j in ids[i : i + DP]])))
+                    for i in range(0, len(ids), args.dp):
+                        jobs.extend(submit(executor, plan([load(j) for j in ids[i : i + args.dp]])))
                 else:
                     jobs = submit(executor, plans)
                 times = [t for j in jobs for t in j.result()]
             counts = Counter(pool.bytes) - before
         seconds = time.monotonic() - begin
-        expected = args.samples * args.tokens * 320
-        assert sum(counts.values()) == expected * (CP if mode in ("full", "placed-full") else 1)
-        assert len(times) == args.samples * CP
+        expected = args.samples * args.tokens * 320 // args.trainers
+        assert sum(counts.values()) == expected * (args.cp if mode in ("full", "placed-full") else 1)
+        assert len(times) == args.samples * args.cp // args.trainers
         result = dict(
             mode=mode,
             rx_bytes=int(rx_path.read_text()) - rx_start,
@@ -318,13 +328,37 @@ def consume(args, pool, start):
             finish=time.time(),
             request_ms=(np.percentile(times, [50, 95, 99]) * 1000).tolist(),
         )
-        write(folder / f"{mode}.json", result)
+        if args.trainers > 1:
+            write(folder / f"{mode}-{args.site}.json", result)
+            if node == 0:
+                group = [wait(folder / f"{mode}-{s}.json") for s in SITES[3:]]
+                begin = min(r["start"] for r in group)
+                end = max(r["finish"] for r in group)
+                total = sum((Counter(r["read_bytes"]) for r in group), Counter())
+                result = dict(
+                    mode=mode,
+                    start=begin,
+                    finish=end,
+                    seconds=end - begin,
+                    read_bytes=dict(total),
+                    rx_bytes=sum(r["rx_bytes"] for r in group),
+                    verified=sum(r["verified"] for r in group),
+                    gib_s=expected * args.trainers / (2**30 * (end - begin)),
+                    host_seconds=[r["seconds"] for r in group],
+                    start_skew_ms=(max(r["start"] for r in group) - begin) * 1000,
+                )
+                write(folder / f"{mode}.json", result)
+            wait(folder / f"{mode}.json")
+        else:
+            write(folder / f"{mode}.json", result)
         print(result, flush=True)
 
     for mode in ["routed"] if args.overlap else args.modes:
         measure(mode)
     if processes:
         processes.shutdown()
+    if args.site != "train":
+        return
     values = list(records.values())
     write(
         folder / "summary.json",
@@ -332,10 +366,11 @@ def consume(args, pool, start):
             start=start,
             samples=len(values),
             tokens=args.tokens,
-            cp=CP,
-            dp=DP,
+            cp=args.cp,
+            dp=args.dp,
             pp=1,
             rank_processes=args.rank_processes,
+            trainer_hosts=args.trainers,
             scheduled_window=args.window,
             first_write=min(d["begin"] for d in values) - start,
             last_write=max(d["begin"] for d in values) - start,
@@ -348,14 +383,16 @@ def consume(args, pool, start):
 
 def main(args):
     folder, site = args.folder, args.site
-    if args.samples < 4 or args.samples % DP or args.tokens % (2 * CP):
-        raise ValueError("need even sample count and sequence length divisible by 2*CP")
+    args.cp, args.dp = (4, 2) if args.trainers == 1 else (32, 1)
+    sites = SITES[: 3 + args.trainers]
+    if args.samples < 4 or args.samples % args.dp or args.tokens % (2 * args.cp):
+        raise ValueError("need samples divisible by DP and sequence length divisible by 2*CP")
     rng = random.Random(42)
     args.schedule = [rng.random() * args.window for _ in range(args.samples)]
     ip = socket.gethostbyname(socket.gethostname())
     secret = (folder / "secret").read_bytes()
-    if site == "train":
-        pool = Pool(site, ip, 64 << 30, args.protocol, Shaper(), engines=args.engines, cache_bytes=6 << 30)
+    if site in sites[3:]:
+        pool = Pool("train", ip, 64 << 30, args.protocol, Shaper(), engines=args.engines, cache_bytes=6 << 30)
         server = None
     else:
         cfg = dict(
@@ -363,7 +400,7 @@ def main(args):
             target="train",
             capacity_mib=65536,
             engines=args.engines,
-            cp=CP,
+            cp=args.cp,
             protocol=args.protocol,
             links=list(map(asdict, LINKS)),
             secret_file=str(folder / "secret"),
@@ -377,18 +414,18 @@ def main(args):
         pool.before_read = Shaper()
     service = relay((ip, 0), pool, secret)
     write(folder / f"{site}.peer", service.server_address)
-    peers = {s: wait(folder / f"{s}.peer") for s in SITES}
+    peers = {s: wait(folder / f"{s}.peer") for s in sites}
     if server:
         server.r3.publisher.peers = peers
     if site == "train":
         write(folder / "start", time.time() + 1)
     start = wait(folder / "start")
-    if site == "train":
+    if site in sites[3:]:
         consume(args, pool, start)
     else:
         produce(args, server, start)
     write(folder / f"{site}.released", True)
-    for s in SITES:
+    for s in sites:
         wait(folder / f"{s}.released")
     service.shutdown()
     pool.drain()
@@ -400,6 +437,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
     parser.add_argument("site", choices=SITES)
+    parser.add_argument("--trainers", type=int, choices=(1, 4), default=1)
     parser.add_argument("--samples", type=int, default=512)
     parser.add_argument("--tokens", type=int, default=524288)
     parser.add_argument("--window", type=float, default=150)
@@ -417,7 +455,11 @@ if __name__ == "__main__":
         "--rank-processes", action="store_true", help="one CPU process per rank after the write barrier"
     )
     args = parser.parse_args()
-    if args.rank_processes and (args.overlap or args.engines % (DP * CP)):
+    if args.site not in SITES[: 3 + args.trainers]:
+        parser.error("trainer number exceeds requested host count")
+    if args.trainers == 4 and (not args.rank_processes or "root" in args.modes):
+        parser.error("CP32 needs --rank-processes and explicit --modes without the single-host root emulation")
+    if args.rank_processes and (args.overlap or args.engines % LOCAL_RANKS):
         parser.error("--rank-processes requires a write barrier and a multiple of 8 engines")
     if min(args.inflight, args.engines, args.tokens) <= 0 or args.window < 0:
         parser.error("invalid concurrency, token count or window")

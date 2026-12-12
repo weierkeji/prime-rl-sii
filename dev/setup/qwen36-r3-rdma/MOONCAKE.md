@@ -77,3 +77,14 @@ run_r3_cpu bench_r3.py "$pipeline" --samples 24 --window 10 --overlap
 The optional preload sets TCP_NODELAY on new TCP sockets in that process. Zero keeps kernel buffer autotuning. A positive value requests fixed receive/send buffers. The emulator adds a serialization queue per directed R3 link and propagation delay before actual TCP reads. The process test shares the queues between ranks. HTTP columns and control traffic run over the real unshaped network. These are simulated sites, with no host-wide NIC or driver changes.
 
 The benchmark generates deterministic synthetic expert IDs, encodes a `BranchSample`, calls the payload server, shuffles references after the write barrier, uses `StepBatch`, `prepare_batch`, `materialize_micro_batches` and `DataLoader._micro_batch_to_tensor`, and verifies SHA-256 on the resulting CPU tensors. All modes reuse the same published data. `direct` reads original chunks, `routed` reads placed chunks, `placed-full` reads every byte on every CP rank and then calls `shard_for_cp`. `root` uses one full reader per data group with local CPU clones of the four slices. It omits GPU scatter. `zigzag` checks aligned per-document order. EP8 describes the 2 × CP4 rank layout. The benchmark runs no expert kernels. Read timers include HTTP, materialization and hashing. They exclude staging, process initialization and the write window. Check the per-mode JSON, `summary.json` and all four `.exit` receipts. Only release results with all expected hashes, byte counts and zero live registrations.
+
+## CP32 across four trainer hosts
+
+Use seven distinct hosts. Assign the three producers as above and set the trainer roles to `train`, `train1`, `train2` and `train3`. Run the following command once per host, using a fresh shared directory. Each trainer hosts eight processes in one CP32 group. PP and DP are both one. This tests the trainer data path without instantiating the model. The model's EP8 mesh cannot span CP32.
+
+```bash
+run_r3_cpu bench_r3.py "$cp32" --trainers 4 --rank-processes \
+    --samples 512 --tokens 524288 --window 150 --modes direct routed zigzag placed-full
+```
+
+Each trainer gets a fixed quarter of each trainer-site link's bandwidth and the same propagation delay. Each host shares its allowance across all eight ranks and their concurrent reads. The first host uses a shared start barrier per mode and measures from the earliest start to the last completion across hosts. Use synchronized clocks and check `start_skew_ms`. The four trainer pools hold distinct rank ranges 0–7, 8–15, 16–23 and 24–31. For a 512K-token sample, each rank consumes two 2.5 MiB ranges. All 32 ranks together check 32,768 chunk hashes per mode. The full control pulls 2,560 GiB, with 640 GiB per trainer. Each chunked mode pulls 80 GiB, with 20 GiB per trainer. These are R3 bytes only. The other HTTP columns are still duplicated across CP ranks.
