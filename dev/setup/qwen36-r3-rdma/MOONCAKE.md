@@ -178,6 +178,40 @@ done
 
 Run `uv run --no-sync python "$experiment/bench_zstd_entropy.py"` on a CPU worker to check sensitivity to synthetic entropy. The default generator draws a uniform starting ID and assigns eight **consecutive** uint8 IDs, wrapping at 256. For a single 512K document at CP32, 2N, its 167,772,160 bytes compressed to 46,342,181 bytes. Uniformly sampling eight distinct IDs in random order instead produced 167,776,896 bytes. No compression gain can be assumed for real routing traces.
 
+### Measured zstd cost and distribution
+
+The [zstd receipts](zstd-results.json) use the same packing digests, placement model and 150 s write schedule as the uncompressed runs. Each result is a single observation. Arrows compare uncompressed to compressed. Read times include decompression, assembly, other HTTP columns and hash checks. Effective data volume before compression is 60.49 GiB per mode.
+
+| CP | Cuts | Encoded GiB | Packed GiB | Packed s | Ratio | Zigzag GiB | Zigzag s | Ratio | Put p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 2N | 16.71 | 18.80 | 47.24 → 25.18 | 1.88× | 16.71 | 33.13 → 27.14 | 1.22× | 659 → 1977 |
+| 32 | 3N | 16.72 | 18.11 | 32.08 → 24.91 | 1.29× | 22.29 | 31.99 → 28.00 | 1.14× | 653 → 2163 |
+| 32 | 4N | 16.73 | 17.77 | 32.40 → 24.68 | 1.31× | 16.73 | 32.66 → 25.62 | 1.27× | 670 → 2163 |
+| 32 | 8N | 16.76 | 17.28 | 33.09 → 24.81 | 1.33× | 16.76 | 33.98 → 27.01 | 1.26× | 668 → 2314 |
+| 32 | 16N | 18.67 | 18.96 | 33.53 → 26.97 | 1.24× | 18.67 | 34.33 → 32.09 | 1.07× | 753 → 2364 |
+| 4 | 2N | 16.70 | 18.38 | 33.09 → 38.92 | 0.85× | 16.70 | 34.94 → 41.24 | 0.85× | 850 → 1733 |
+| 4 | 3N | 16.70 | 17.82 | 33.79 → 37.91 | 0.89× | 22.27 | 36.16 → 44.48 | 0.81× | 666 → 1671 |
+| 4 | 4N | 16.70 | 17.54 | 33.37 → 40.35 | 0.83× | 16.70 | 34.75 → 40.67 | 0.85× | 714 → 1725 |
+| 4 | 8N | 16.70 | 17.12 | 34.30 → 39.20 | 0.87× | 16.70 | 36.34 → 42.22 | 0.86× | 726 → 1998 |
+| 4 | 16N | 16.71 | 16.92 | 34.51 → 37.61 | 0.92× | 16.71 | 37.06 → 39.26 | 0.94× | 747 → 2103 |
+
+Compression and decoding use summed thread CPU seconds. Decoding includes frame checks and range assembly. Staging is extra traffic during placement. The last column sums time to last publication and a single packed read, excluding process initialization, reference generation and other read modes. The write schedule can hide compression work within the 150 s window.
+
+| CP | Cuts | Encode CPU s | Packed decode CPU s | Zigzag decode CPU s | Metadata MiB | Staged GiB | Last commit s | Commit + packed s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 2N | 397.2 | 278.2 | 247.7 | 4.24 | 5.47 | 152.49 | 198.72 → 177.68 |
+| 32 | 3N | 409.8 | 268.8 | 306.8 | 6.32 | 5.47 | 152.88 | 183.34 → 177.79 |
+| 32 | 4N | 410.5 | 261.1 | 238.3 | 8.40 | 5.47 | 152.95 | 183.53 → 177.63 |
+| 32 | 8N | 415.4 | 255.9 | 242.3 | 16.72 | 5.51 | 152.65 | 184.34 → 177.46 |
+| 32 | 16N | 448.5 | 252.7 | 246.0 | 33.22 | 6.16 | 153.15 | 184.85 → 180.12 |
+| 4 | 2N | 375.3 | 253.0 | 247.4 | 0.60 | 5.59 | 152.41 | 184.66 → 191.33 |
+| 4 | 3N | 375.6 | 253.2 | 293.7 | 0.86 | 5.58 | 152.58 | 184.93 → 190.48 |
+| 4 | 4N | 381.3 | 256.5 | 249.9 | 1.12 | 5.58 | 152.61 | 184.51 → 192.97 |
+| 4 | 8N | 404.2 | 260.1 | 255.5 | 2.16 | 5.48 | 152.71 | 185.53 → 191.92 |
+| 4 | 16N | 412.9 | 252.8 | 249.7 | 4.24 | 5.47 | 152.85 | 185.70 → 190.47 |
+
+At CP4, decompression on one trainer outweighed the network savings across all five multipliers. At CP32, four trainers shared that cost. 4N had the lowest observed packed and zigzag read times. 8N had the smallest packed transfer but similar packed time. At 16N the 256K endpoint stored 34.21% of raw bytes compared with 27.75% at 8N. Shorter frames can reduce compression effectiveness. For this synthetic run, retaining 4N instead of 16N also avoids about 25 MiB of descriptors. These comparisons are single trials.
+
 ## Sparse weight broadcast simulation
 
 One trainer sends the same 433.6 MiB sparse update to three rollout ranks (local, fast, slow). This uses the approximate update size from the parent experiment. The [directed links and available memory](weight-topology.json) are synthetic. The solver runs offline. The training sync process can replay its schedule.
