@@ -1,0 +1,239 @@
+"""Real Mooncake TCP, payload HTTP, and trainer packing on CPU."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import msgspec
+import numpy as np
+import pytest
+
+pytest.importorskip("mooncake.engine")
+
+from prime_rl.trainer.rl.data import DataLoader
+from prime_rl.transports.batch.types import (
+    MicroBatchPlan,
+    RoutedExperts,
+    SampleBody,
+    SampleRef,
+    SamplerSupport,
+    StepBatch,
+)
+from prime_rl.transports.payload import PayloadServer, materialize_micro_batches
+from prime_rl.transports.r3p2p.runtime import Reader
+from prime_rl.transports.r3p2p.transport import Pool
+
+
+@pytest.mark.parametrize("compression", ["none", "zstd"])
+def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
+    host = "127.0.0.1"
+    stages = [[0, 2], [1, 3]]
+    cfg = dict(
+        site="source",
+        compression=compression,
+        target="train",
+        capacity_mib=16,
+        cp=4,
+        stages=stages,
+        field_targets=dict(sampler_support="train", logprobs="train"),
+        links=[dict(src="source", dst="train", latency_ms=0.1, mib_s=1000)],
+    )
+    cfg_path = tmp_path / "test.json"
+    cfg_path.write_text(json.dumps(cfg))
+    monkeypatch.setenv("PRL_R3_CONFIG", str(cfg_path))
+    monkeypatch.setenv("PRL_NODE_IP", host)
+    monkeypatch.setenv("PRL_R3_RECEIPTS", str(tmp_path))
+    server = PayloadServer(host)
+    pool = Pool("train", host, 16 << 20, engines=2, cache_bytes=1 << 20)
+    refs = []
+    arrays = []
+    try:
+        for i, n in enumerate([17, 13]):
+            key = f"doc{i}"
+            routes = np.arange(n * 4 * 2, dtype=np.int16).reshape(n, 4, 2) + i * 1000
+            arrays.append(routes[:-1])
+            sampled = np.ones(n, np.bool_).tobytes()
+            support = SamplerSupport(
+                np.arange(n, dtype=np.int32).tobytes(), np.ones(n, np.int32).tobytes(), sampled, bytes(n * 4)
+            )
+            body = SampleBody(
+                bytes(n * 4),
+                sampled,
+                sampled,
+                np.full(n, -1, np.float32).tobytes(),
+                bytes(n * 4),
+                routed_experts=RoutedExperts(routes.tobytes(), list(routes.shape), "int16"),
+                sampler_support=support,
+            )
+            server.put(key, msgspec.msgpack.encode(body))
+            assert server.set_advantages(key, np.ones(n, np.float32).tobytes())
+            saved = tmp_path / key
+            assert server.persist_blob(key, saved)
+            restored = msgspec.msgpack.decode(saved.read_bytes(), type=SampleBody)
+            assert restored.routed_experts == body.routed_experts
+            assert restored.logprobs == body.logprobs and restored.sampler_support == support
+            assert restored.advantages == np.ones(n, np.float32).tobytes()
+            assert server.replace(
+                key, msgspec.msgpack.encode(msgspec.structs.replace(restored, ref_logprobs=bytes(n * 4)))
+            )
+            refs.append(
+                SampleRef(server.url, key, n - 1, "math", key, 0, 1.0, fields=["routed_experts", "sampler_support"])
+            )
+        # Exercise truncation, repeated padding, noncontiguous PP and a storage CP degree
+        # that differs from the consuming CP degree.
+        expected = np.concatenate(arrays)
+        expected = np.concatenate([expected, expected[:4]])
+
+        def consume(pair):
+            stage, rank = pair
+            plan = MicroBatchPlan(refs, 0, 0, padding=4)
+            with ThreadPoolExecutor(2) as fetch:
+                reader = Reader(pool, rank, 2, stage, 2)
+                mb = materialize_micro_batches([plan], fetch, reader).micro_batches[0]
+                reader.record_step(0, stage * 2 + rank, [mb])
+            actual = np.frombuffer(mb.routed_experts.data, np.int16).reshape(mb.routed_experts.shape)
+            np.testing.assert_array_equal(actual, np.split(expected, 2)[rank][:, stages[stage], :])
+            np.testing.assert_array_equal(np.frombuffer(mb.inference_logprobs, np.float32)[:28], -1.0)
+            assert len(mb.sampler_support.counts) == 32 * 4
+
+        with ThreadPoolExecutor(4) as executor:
+            list(executor.map(consume, [(p, r) for p in range(2) for r in range(2)]))
+
+        loader = DataLoader.__new__(DataLoader)
+        loader.seq_len, loader.pad_to_multiple_of, loader.bin_cost = 16, 4, sum
+        loader.dp_world_size, loader.dp_rank = 1, 0
+        loader.world = SimpleNamespace(rank=0)
+        loader.reader = Reader(pool, 0, 2, 0, 2)
+        batch = StepBatch(refs, 0, 0)
+        with ThreadPoolExecutor(2) as loader.payload_pool:
+            step = loader._prepare(batch, 1, False)
+            assert step.fetch_error is None, step.fetch_error
+            assert len(step.micro_batches) == 2
+            rows = json.loads((tmp_path / "step-1-rank-0.json").read_text())["rows"]
+            assert sum(r["r3_bytes"] for r in rows) == 28 // 2 * 2 * 2 * 2
+            server.delete(refs[0].id)
+            failed = loader._prepare(batch, 2, True)
+            assert failed.fetch_error is not None and failed.urls == []
+            assert failed.digest == step.digest
+    finally:
+        for key in list(server.blobs):
+            server.delete(key)
+        pool.drain()
+        server.http.shutdown()
+        server.http.server_close()
+    assert not server.r3.publisher.pool.used and not pool.used
+
+
+def test_multihop_release_and_cache_eviction():
+    import secrets
+
+    from prime_rl.transports.r3p2p.routing import Link, Router
+    from prime_rl.transports.r3p2p.transport import Publisher, relay
+
+    secret = secrets.token_bytes(32)
+    host = "127.0.0.1"
+    src, a, b = (Pool(site, host, 1 << 20) for site in "sab")
+    dst = Pool("t", host, 1024, cache_bytes=800)
+    peers = {pool.site: relay((host, 0), pool, secret) for pool in (a, b)}
+    try:
+        router = Router([Link(x, y, 0, 100) for x, y in zip("sab", "abt")])
+        writer = Publisher(src, router, {k: v.server_address for k, v in peers.items()}, secret)
+        raw = np.arange(1024, dtype=np.uint8)
+        key, leases, _, parts = writer.publish(raw, [(0, 400, "t"), (400, 624, "t")])
+        assert [site for site, _ in leases] == ["a", "b"]
+        assert dst.read(parts[:1]) == raw[:400].tobytes()
+        assert dst.read(parts[1:]) == raw[400:].tobytes()
+        assert dst.read(parts) == raw.tobytes()
+        assert dst.bytes == {"b": 2048}
+        assert a.bytes == {"s": 1024} and b.bytes == {"a": 1024}
+        writer.release(key, leases)
+        writer.workers.shutdown()
+        dst.drain()
+        assert not any(pool.used for pool in (src, a, b, dst))
+    finally:
+        for service in peers.values():
+            service.shutdown()
+            service.server_close()
+
+
+def test_mixed_frames_and_exact_spans_with_padding(monkeypatch):
+    monkeypatch.setenv("PRL_NODE_IP", "127.0.0.1")
+    from prime_rl.transports.r3p2p.runtime import Writer
+
+    cfg = dict(
+        site="source",
+        target="trainer",
+        cp=3,
+        chunks_per_cp=3,
+        capacity_mib=4,
+        links=[dict(src="source", dst="trainer", latency_ms=0.1, mib_s=1000)],
+    )
+    writers = [Writer(dict(cfg, compression=codec)) for codec in ("none", "zstd")]
+    pool = Pool("trainer", "127.0.0.1", 4 << 20)
+    entries = []
+    original = []
+    try:
+        for writer, n in zip(writers, (9, 18), strict=True):
+            arr = np.arange(n * 2 * 3, dtype=np.uint8).reshape(n, 2, 3)
+            original.append(arr)
+            entries.append(
+                writer.put(SimpleNamespace(routed_experts=RoutedExperts(arr.tobytes(), list(arr.shape), "uint8")))
+            )
+        expected = np.concatenate([*original, original[0][:5]])
+        for rank in (0, 1):
+            reader = Reader(pool, rank, 2)
+            buf, shape, dtype = reader.packed([9, 18], 5, [m for _, m in entries])
+            np.testing.assert_array_equal(np.frombuffer(buf, dtype).reshape(shape), np.split(expected, 2)[rank])
+    finally:
+        for writer, (pins, _) in zip(writers, entries):
+            writer.release(pins)
+            writer.publisher.workers.shutdown()
+    assert pool.used == 0
+
+
+def test_bad_r3_frame_is_rejected():
+    import pyzstd
+
+    from prime_rl.transports.r3p2p.runtime import compress_frames, decode_frame
+
+    data = np.arange(256, dtype=np.uint8)
+    encoded, _ = compress_frames(data, [(0, len(data), "trainer")])
+    with pytest.raises(ValueError, match="length"):
+        decode_frame(encoded, 255)
+    corrupt = encoded.copy()
+    corrupt[-1] ^= 1
+    with pytest.raises(pyzstd.ZstdError):
+        decode_frame(corrupt, 256)
+
+
+def test_whole_frame_is_fetched_once_for_both_zigzag_intervals(monkeypatch):
+    from prime_rl.transports.r3p2p.runtime import Writer
+
+    monkeypatch.setenv("PRL_NODE_IP", "127.0.0.1")
+    writer = Writer(
+        dict(
+            site="source",
+            target="trainer",
+            cp=1,
+            chunks_per_cp=1,
+            capacity_mib=4,
+            compression="zstd",
+            links=[dict(src="source", dst="trainer", latency_ms=0.1, mib_s=1000)],
+        )
+    )
+    pool = Pool("trainer", "127.0.0.1", 4 << 20)
+    data = np.arange(128 * 4 * 8, dtype=np.uint8).reshape(128, 4, 8)
+    pins, manifest = writer.put(
+        SimpleNamespace(routed_experts=RoutedExperts(data.tobytes(), list(data.shape), "uint8"))
+    )
+    try:
+        assert len(manifest["placed"]) == 1
+        reader = Reader(pool, 1, 4, order="zigzag")
+        buf, shape, dtype = reader.packed([128], 0, [manifest])
+        np.testing.assert_array_equal(
+            np.frombuffer(buf, dtype).reshape(shape), np.concatenate([data[16:32], data[96:112]])
+        )
+        assert pool.bytes["source"] == manifest["placed"][0]["size"]
+    finally:
+        writer.release(pins)
+        writer.publisher.workers.shutdown()

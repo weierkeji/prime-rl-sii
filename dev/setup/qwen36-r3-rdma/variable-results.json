@@ -1,0 +1,1178 @@
+{
+  "4": {
+    "2": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 2,
+      "manifest_bytes": 617644,
+      "plan_sha256": "72a1c1f36702827506b70327031672e8da217df63591fd0e1a214a655b3ee1df",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 384,
+      "storage_chunks": 4096,
+      "rows_crossing_chunks": 128,
+      "cp": 4,
+      "dp": 2,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 1,
+      "scheduled_window": 150.0,
+      "first_write": 0.06159663200378418,
+      "last_write": 151.04248714447021,
+      "last_commit": 151.57032561302185,
+      "put_ms": [
+        251.91986560821533,
+        849.535846710205,
+        1203.3013486862178
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 21669048320,
+      "registered_bytes": 86619975680,
+      "registrations": 852,
+      "writer_cpu_seconds": 464.430670619,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "requests": {
+            "regions": 4480,
+            "batches": 1135,
+            "cpu_seconds": 376.39375255299996
+          },
+          "rx_bytes": 76526600652,
+          "seconds": 33.09122907370329,
+          "read_bytes": {
+            "fast": 32424734720,
+            "local": 32467271680,
+            "slow": 58920960
+          },
+          "verified": 512,
+          "gib_s": 1.8279848342244898,
+          "request_ms": [
+            909.0514201670885,
+            1398.6643869429824,
+            1609.2799846455448
+          ]
+        },
+        "zigzag": {
+          "requests": {
+            "regions": 4096,
+            "batches": 2385,
+            "cpu_seconds": 436.063021939
+          },
+          "rx_bytes": 76556042730,
+          "seconds": 34.941132951527834,
+          "read_bytes": {
+            "slow": 58920960,
+            "fast": 32424734720,
+            "local": 32467271680
+          },
+          "verified": 4096,
+          "gib_s": 1.7312050235031984,
+          "request_ms": [
+            1024.6193818747997,
+            1429.4883530586958,
+            1588.0454020202155
+          ]
+        },
+        "whole": {
+          "requests": {
+            "regions": 4480,
+            "batches": 1135,
+            "cpu_seconds": 444.232479892
+          },
+          "rx_bytes": 83079761858,
+          "seconds": 38.475377932190895,
+          "read_bytes": {
+            "fast": 35511690240,
+            "local": 35891458560,
+            "slow": 73940480
+          },
+          "verified": 512,
+          "gib_s": 1.572181175170945,
+          "request_ms": [
+            1082.0535980165005,
+            1570.5222990363836,
+            1715.3859784081578
+          ]
+        },
+        "direct": {
+          "requests": {
+            "regions": 4480,
+            "batches": 881,
+            "cpu_seconds": 385.792696105
+          },
+          "rx_bytes": 76499753497,
+          "seconds": 163.70128164067864,
+          "read_bytes": {
+            "fast": 21619671040,
+            "local": 21603287040,
+            "slow": 21727969280
+          },
+          "verified": 512,
+          "gib_s": 0.36951613503767894,
+          "request_ms": [
+            982.3578670620918,
+            11063.459613360465,
+            17626.606841124587
+          ]
+        },
+        "placed-full": {
+          "requests": {
+            "regions": 16384,
+            "batches": 2404,
+            "cpu_seconds": 953.0641638189999
+          },
+          "rx_bytes": 271905905032,
+          "seconds": 122.58036053553224,
+          "read_bytes": {
+            "fast": 129698938880,
+            "local": 129869086720,
+            "slow": 235683840
+          },
+          "verified": 512,
+          "gib_s": 0.49347435941864337,
+          "request_ms": [
+            3695.644875988364,
+            5315.649496950208,
+            5966.529914215206
+          ]
+        }
+      }
+    },
+    "3": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 3,
+      "manifest_bytes": 890369,
+      "plan_sha256": "72a1c1f36702827506b70327031672e8da217df63591fd0e1a214a655b3ee1df",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 384,
+      "storage_chunks": 6144,
+      "rows_crossing_chunks": 128,
+      "cp": 4,
+      "dp": 2,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 1,
+      "scheduled_window": 150.0,
+      "first_write": 0.06156611442565918,
+      "last_write": 149.98351120948792,
+      "last_commit": 151.14249277114868,
+      "put_ms": [
+        235.93950271606445,
+        665.8944606781006,
+        917.1837997436521
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 21675997760,
+      "registered_bytes": 86626925120,
+      "registrations": 852,
+      "writer_cpu_seconds": 432.90505291299996,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "requests": {
+            "regions": 6528,
+            "batches": 1152,
+            "cpu_seconds": 431.683014715
+          },
+          "rx_bytes": 76523573513,
+          "seconds": 33.788936994969845,
+          "read_bytes": {
+            "local": 32479216000,
+            "fast": 32419739840,
+            "slow": 51971520
+          },
+          "verified": 512,
+          "gib_s": 1.7902387666585458,
+          "request_ms": [
+            948.4921786934137,
+            1382.426788471639,
+            1639.056571498513
+          ]
+        },
+        "zigzag": {
+          "requests": {
+            "regions": 8192,
+            "batches": 2397,
+            "cpu_seconds": 443.937468031
+          },
+          "rx_bytes": 76543066351,
+          "seconds": 36.16381802037358,
+          "read_bytes": {
+            "local": 32479216000,
+            "fast": 32419739840,
+            "slow": 51971520
+          },
+          "verified": 4096,
+          "gib_s": 1.6726736335886816,
+          "request_ms": [
+            1048.2487305998802,
+            1502.7153119444845,
+            1660.1848246902225
+          ]
+        },
+        "whole": {
+          "requests": {
+            "regions": 6528,
+            "batches": 1152,
+            "cpu_seconds": 466.48540689799995
+          },
+          "rx_bytes": 80892591233,
+          "seconds": 38.966300059109926,
+          "read_bytes": {
+            "local": 34633119040,
+            "fast": 34616608960,
+            "slow": 51971520
+          },
+          "verified": 512,
+          "gib_s": 1.5523738410066499,
+          "request_ms": [
+            1096.342159435153,
+            1520.16278244555,
+            1672.9206094145768
+          ]
+        },
+        "whole-zigzag": {
+          "requests": {
+            "regions": 8192,
+            "batches": 2397,
+            "cpu_seconds": 562.1007106720001
+          },
+          "rx_bytes": 98271828909,
+          "seconds": 47.79128161072731,
+          "read_bytes": {
+            "fast": 43222419200,
+            "local": 43313464960,
+            "slow": 65348480
+          },
+          "verified": 4096,
+          "gib_s": 1.265717571361392,
+          "request_ms": [
+            1392.1433500945568,
+            1940.2082607150078,
+            2235.1167826727033
+          ]
+        }
+      }
+    },
+    "4": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 4,
+      "manifest_bytes": 1165289,
+      "plan_sha256": "72a1c1f36702827506b70327031672e8da217df63591fd0e1a214a655b3ee1df",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 384,
+      "storage_chunks": 8192,
+      "rows_crossing_chunks": 128,
+      "cp": 4,
+      "dp": 2,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 1,
+      "scheduled_window": 150.0,
+      "first_write": 0.06175947189331055,
+      "last_write": 149.914612531662,
+      "last_commit": 151.14262509346008,
+      "put_ms": [
+        224.38514232635498,
+        714.4274592399596,
+        969.2639684677122
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 21684016640,
+      "registered_bytes": 86634944000,
+      "registrations": 852,
+      "writer_cpu_seconds": 432.676043768,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "requests": {
+            "regions": 8576,
+            "batches": 1142,
+            "cpu_seconds": 411.892411926
+          },
+          "rx_bytes": 76536833156,
+          "seconds": 33.36850405484438,
+          "read_bytes": {
+            "local": 33679522560,
+            "fast": 31227452160,
+            "slow": 43952640
+          },
+          "verified": 512,
+          "gib_s": 1.8127952272944718,
+          "request_ms": [
+            952.4265583604574,
+            1396.0491869598627,
+            1579.7818433120842
+          ]
+        },
+        "zigzag": {
+          "requests": {
+            "regions": 8192,
+            "batches": 2382,
+            "cpu_seconds": 439.14033156400006
+          },
+          "rx_bytes": 76536462033,
+          "seconds": 34.74916588142514,
+          "read_bytes": {
+            "local": 33679522560,
+            "fast": 31227452160,
+            "slow": 43952640
+          },
+          "verified": 4096,
+          "gib_s": 1.740768831660292,
+          "request_ms": [
+            1004.6892184764147,
+            1421.542108245194,
+            1578.5728233680127
+          ]
+        },
+        "whole": {
+          "requests": {
+            "regions": 8576,
+            "batches": 1142,
+            "cpu_seconds": 465.926630312
+          },
+          "rx_bytes": 79811870904,
+          "seconds": 39.6092630662024,
+          "read_bytes": {
+            "local": 35387426560,
+            "fast": 32782629120,
+            "slow": 43952640
+          },
+          "verified": 512,
+          "gib_s": 1.5271747114172634,
+          "request_ms": [
+            1105.830466374755,
+            1551.4925306662917,
+            1900.6715002283452
+          ]
+        }
+      }
+    },
+    "8": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 8,
+      "manifest_bytes": 2256211,
+      "plan_sha256": "72a1c1f36702827506b70327031672e8da217df63591fd0e1a214a655b3ee1df",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 384,
+      "storage_chunks": 16384,
+      "rows_crossing_chunks": 128,
+      "cp": 4,
+      "dp": 2,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 1,
+      "scheduled_window": 150.0,
+      "first_write": 0.0615999698638916,
+      "last_write": 149.90889048576355,
+      "last_commit": 151.23124718666077,
+      "put_ms": [
+        243.91627311706543,
+        725.6217837333679,
+        957.2182655334473
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 21010031360,
+      "registered_bytes": 85960958720,
+      "registrations": 852,
+      "writer_cpu_seconds": 431.379954492,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "requests": {
+            "regions": 16768,
+            "batches": 1328,
+            "cpu_seconds": 409.391688995
+          },
+          "rx_bytes": 76562875095,
+          "seconds": 34.29922325536609,
+          "read_bytes": {
+            "local": 32467271680,
+            "fast": 31765717760,
+            "slow": 717937920
+          },
+          "verified": 512,
+          "gib_s": 1.7636045120384605,
+          "request_ms": [
+            958.5219249129295,
+            1389.8870909586549,
+            1600.773522742092
+          ]
+        },
+        "zigzag": {
+          "requests": {
+            "regions": 16384,
+            "batches": 2582,
+            "cpu_seconds": 447.326423532
+          },
+          "rx_bytes": 76571327437,
+          "seconds": 36.34004740789533,
+          "read_bytes": {
+            "local": 32467271680,
+            "fast": 31765717760,
+            "slow": 717937920
+          },
+          "verified": 4096,
+          "gib_s": 1.664562079779672,
+          "request_ms": [
+            1049.5208613574505,
+            1484.8363250494003,
+            1674.406186006963
+          ]
+        },
+        "whole": {
+          "requests": {
+            "regions": 16768,
+            "batches": 1328,
+            "cpu_seconds": 461.78471189900006
+          },
+          "rx_bytes": 78185440292,
+          "seconds": 39.41016757115722,
+          "read_bytes": {
+            "local": 33278776960,
+            "fast": 32578480000,
+            "slow": 725210880
+          },
+          "verified": 512,
+          "gib_s": 1.5348898170341356,
+          "request_ms": [
+            1107.4558421969414,
+            1525.9148051962256,
+            1650.1754007488487
+          ]
+        }
+      }
+    },
+    "16": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 16,
+      "manifest_bytes": 4438330,
+      "plan_sha256": "72a1c1f36702827506b70327031672e8da217df63591fd0e1a214a655b3ee1df",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 384,
+      "storage_chunks": 32768,
+      "rows_crossing_chunks": 128,
+      "cp": 4,
+      "dp": 2,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 1,
+      "scheduled_window": 150.0,
+      "first_write": 0.0616297721862793,
+      "last_write": 150.03973126411438,
+      "last_commit": 151.18301033973694,
+      "put_ms": [
+        240.5843734741211,
+        746.9992160797119,
+        964.8826813697815
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 20710781760,
+      "registered_bytes": 85661709120,
+      "registrations": 852,
+      "writer_cpu_seconds": 428.419749042,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "requests": {
+            "regions": 33152,
+            "batches": 1439,
+            "cpu_seconds": 419.472254294
+          },
+          "rx_bytes": 76595610579,
+          "seconds": 34.51448842138052,
+          "read_bytes": {
+            "fast": 31473431040,
+            "local": 32460308800,
+            "slow": 1017187520
+          },
+          "verified": 512,
+          "gib_s": 1.7526049974742353,
+          "request_ms": [
+            988.7250643223524,
+            1434.2565916478632,
+            1684.2235817015164
+          ]
+        },
+        "zigzag": {
+          "requests": {
+            "regions": 32768,
+            "batches": 2854,
+            "cpu_seconds": 444.702924007
+          },
+          "rx_bytes": 76591716209,
+          "seconds": 37.06443076208234,
+          "read_bytes": {
+            "local": 32460308800,
+            "fast": 31473431040,
+            "slow": 1017187520
+          },
+          "verified": 4096,
+          "gib_s": 1.6320300527712648,
+          "request_ms": [
+            1061.7419388145208,
+            1459.5907116308808,
+            1620.8195634558797
+          ]
+        },
+        "whole": {
+          "requests": {
+            "regions": 33152,
+            "batches": 1439,
+            "cpu_seconds": 457.212064523
+          },
+          "rx_bytes": 77417591550,
+          "seconds": 38.74979845061898,
+          "read_bytes": {
+            "local": 32859454400,
+            "fast": 31873405760,
+            "slow": 1033837440
+          },
+          "verified": 512,
+          "gib_s": 1.5610472134368447,
+          "request_ms": [
+            1118.0482432246208,
+            1563.1142605096102,
+            1894.4728668034065
+          ]
+        }
+      }
+    }
+  },
+  "32": {
+    "2": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 2,
+      "manifest_bytes": 4438331,
+      "plan_sha256": "317694eb2365bdf59527c575293376d74452be8d42b4de55679b3bc1a87480a9",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 3968,
+      "storage_chunks": 32768,
+      "rows_crossing_chunks": 128,
+      "cp": 32,
+      "dp": 1,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 4,
+      "scheduled_window": 150.0,
+      "first_write": 0.06170320510864258,
+      "last_write": 150.22855758666992,
+      "last_commit": 151.48414826393127,
+      "put_ms": [
+        221.63748741149902,
+        658.8869094848633,
+        825.1869535446167
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 20709853760,
+      "registered_bytes": 85660781120,
+      "registrations": 852,
+      "writer_cpu_seconds": 430.87126470500004,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "seconds": 47.24015784263611,
+          "read_bytes": {
+            "local": 32462829440,
+            "fast": 31469982400,
+            "slow": 1018115520
+          },
+          "rx_bytes": 156547544453,
+          "verified": 4096,
+          "requests": {
+            "regions": 36736,
+            "batches": 6452,
+            "cpu_seconds": 1089.974295176
+          },
+          "gib_s": 1.2804839707369324,
+          "host_seconds": [
+            31.20494133979082,
+            29.54692940041423,
+            31.899428967386484,
+            47.23992505297065
+          ],
+          "start_skew_ms": 0.4265308380126953
+        },
+        "zigzag": {
+          "seconds": 33.13119053840637,
+          "read_bytes": {
+            "local": 32462829440,
+            "fast": 31469982400,
+            "slow": 1018115520
+          },
+          "rx_bytes": 156527387726,
+          "verified": 32768,
+          "requests": {
+            "regions": 32768,
+            "batches": 18253,
+            "cpu_seconds": 875.297297539
+          },
+          "gib_s": 1.8257799949101297,
+          "host_seconds": [
+            32.923559211194515,
+            33.13097754120827,
+            31.79336693510413,
+            31.89786273613572
+          ],
+          "start_skew_ms": 0.19431114196777344
+        },
+        "whole": {
+          "seconds": 35.644975900650024,
+          "read_bytes": {
+            "local": 36586091840,
+            "fast": 35344621120,
+            "slow": 1122235200
+          },
+          "rx_bytes": 164670839658,
+          "verified": 4096,
+          "requests": {
+            "regions": 36736,
+            "batches": 6452,
+            "cpu_seconds": 874.8964407660001
+          },
+          "gib_s": 1.6970207824288366,
+          "host_seconds": [
+            35.38758960738778,
+            33.76195912435651,
+            35.64438122138381,
+            34.71812954545021
+          ],
+          "start_skew_ms": 0.3337860107421875
+        },
+        "direct": {
+          "seconds": 170.70475125312805,
+          "read_bytes": {
+            "local": 21603287040,
+            "fast": 21619671040,
+            "slow": 21727969280
+          },
+          "rx_bytes": 156493116133,
+          "verified": 4096,
+          "requests": {
+            "regions": 36736,
+            "batches": 4465,
+            "cpu_seconds": 777.568617265
+          },
+          "gib_s": 0.3543560706337966,
+          "host_seconds": [
+            156.9804527014494,
+            165.67947943136096,
+            164.39245596900582,
+            170.7045724838972
+          ],
+          "start_skew_ms": 0.3376007080078125
+        },
+        "placed-full": {
+          "seconds": 938.7698018550873,
+          "read_bytes": {
+            "local": 1038810542080,
+            "fast": 1007039436800,
+            "slow": 32579696640
+          },
+          "rx_bytes": 2178936419269,
+          "verified": 4096,
+          "requests": {
+            "regions": 1048576,
+            "batches": 24256,
+            "cpu_seconds": 6500.140950565
+          },
+          "gib_s": 0.06443567397784242,
+          "host_seconds": [
+            938.769023232162,
+            938.7399311512709,
+            938.5902756415308,
+            938.421732019633
+          ],
+          "start_skew_ms": 0.4038810729980469
+        }
+      }
+    },
+    "3": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 3,
+      "manifest_bytes": 6620296,
+      "plan_sha256": "317694eb2365bdf59527c575293376d74452be8d42b4de55679b3bc1a87480a9",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 3968,
+      "storage_chunks": 49152,
+      "rows_crossing_chunks": 128,
+      "cp": 32,
+      "dp": 1,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 4,
+      "scheduled_window": 150.0,
+      "first_write": 0.06172657012939453,
+      "last_write": 149.92525625228882,
+      "last_commit": 151.25916624069214,
+      "put_ms": [
+        206.48229122161865,
+        652.567458152771,
+        753.4029126167296
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 20822644160,
+      "registered_bytes": 85773571520,
+      "registrations": 852,
+      "writer_cpu_seconds": 434.86217195300003,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "seconds": 32.079630613327026,
+          "read_bytes": {
+            "local": 32467262400,
+            "fast": 31578339840,
+            "slow": 905325120
+          },
+          "rx_bytes": 156598149633,
+          "verified": 4096,
+          "requests": {
+            "regions": 53120,
+            "batches": 6635,
+            "cpu_seconds": 860.426745943
+          },
+          "gib_s": 1.885628473148575,
+          "host_seconds": [
+            31.802354883402586,
+            29.833741027861834,
+            32.078777350485325,
+            31.362577095627785
+          ],
+          "start_skew_ms": 0.8127689361572266
+        },
+        "zigzag": {
+          "seconds": 31.99119210243225,
+          "read_bytes": {
+            "local": 32467262400,
+            "fast": 31578339840,
+            "slow": 905325120
+          },
+          "rx_bytes": 156620942777,
+          "verified": 32768,
+          "requests": {
+            "regions": 65536,
+            "batches": 20125,
+            "cpu_seconds": 862.8657838000001
+          },
+          "gib_s": 1.8908412258878944,
+          "host_seconds": [
+            31.99062643200159,
+            31.486441511660814,
+            31.34018326178193,
+            30.925057999789715
+          ],
+          "start_skew_ms": 0.3764629364013672
+        },
+        "whole": {
+          "seconds": 33.947426080703735,
+          "read_bytes": {
+            "local": 35186900800,
+            "fast": 34192829440,
+            "slow": 972531840
+          },
+          "rx_bytes": 162016298378,
+          "verified": 4096,
+          "requests": {
+            "regions": 53120,
+            "batches": 6635,
+            "cpu_seconds": 778.166718569
+          },
+          "gib_s": 1.7818807455025807,
+          "host_seconds": [
+            33.94698155671358,
+            32.50186022371054,
+            33.85896389558911,
+            33.478151708841324
+          ],
+          "start_skew_ms": 0.2593994140625
+        },
+        "whole-zigzag": {
+          "seconds": 42.068997859954834,
+          "read_bytes": {
+            "local": 43128717760,
+            "fast": 42239599680,
+            "slow": 1232949760
+          },
+          "rx_bytes": 178335089596,
+          "verified": 32768,
+          "requests": {
+            "regions": 65536,
+            "batches": 20125,
+            "cpu_seconds": 910.2605230629999
+          },
+          "gib_s": 1.437882240360148,
+          "host_seconds": [
+            42.068536538630724,
+            41.00482561811805,
+            41.63847118988633,
+            41.55095689371228
+          ],
+          "start_skew_ms": 0.22983551025390625
+        }
+      }
+    },
+    "4": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 4,
+      "manifest_bytes": 8802260,
+      "plan_sha256": "317694eb2365bdf59527c575293376d74452be8d42b4de55679b3bc1a87480a9",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 3968,
+      "storage_chunks": 65536,
+      "rows_crossing_chunks": 128,
+      "cp": 32,
+      "dp": 1,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 4,
+      "scheduled_window": 150.0,
+      "first_write": 0.061699867248535156,
+      "last_write": 149.8938410282135,
+      "last_commit": 151.1326310634613,
+      "put_ms": [
+        220.09634971618652,
+        670.1740860939026,
+        870.5631017684937
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 20722597120,
+      "registered_bytes": 85673524480,
+      "registrations": 852,
+      "writer_cpu_seconds": 435.325793375,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "seconds": 32.40090775489807,
+          "read_bytes": {
+            "local": 32312495680,
+            "fast": 31633059520,
+            "slow": 1005372160
+          },
+          "rx_bytes": 156670582798,
+          "verified": 4096,
+          "requests": {
+            "regions": 69504,
+            "batches": 6939,
+            "cpu_seconds": 805.90887875
+          },
+          "gib_s": 1.8669311782918725,
+          "host_seconds": [
+            31.63758698105812,
+            31.325554739683867,
+            32.40009107068181,
+            31.794188991189003
+          ],
+          "start_skew_ms": 0.5130767822265625
+        },
+        "zigzag": {
+          "seconds": 32.66114044189453,
+          "read_bytes": {
+            "local": 32312495680,
+            "fast": 31633059520,
+            "slow": 1005372160
+          },
+          "rx_bytes": 156689422980,
+          "verified": 32768,
+          "requests": {
+            "regions": 65536,
+            "batches": 20225,
+            "cpu_seconds": 844.701652306
+          },
+          "gib_s": 1.8520561154376318,
+          "host_seconds": [
+            32.66053321957588,
+            31.791080087423325,
+            32.01297749206424,
+            31.282859709113836
+          ],
+          "start_skew_ms": 0.3120899200439453
+        },
+        "whole": {
+          "seconds": 34.22588109970093,
+          "read_bytes": {
+            "local": 34314477120,
+            "fast": 33611061120,
+            "slow": 1076398080
+          },
+          "rx_bytes": 160757420517,
+          "verified": 4096,
+          "requests": {
+            "regions": 69504,
+            "batches": 6939,
+            "cpu_seconds": 793.068530706
+          },
+          "gib_s": 1.7673837151589562,
+          "host_seconds": [
+            34.20441281795502,
+            32.70567491278052,
+            34.22529138997197,
+            32.826586592942476
+          ],
+          "start_skew_ms": 0.3037452697753906
+        }
+      }
+    },
+    "8": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 8,
+      "manifest_bytes": 17530314,
+      "plan_sha256": "317694eb2365bdf59527c575293376d74452be8d42b4de55679b3bc1a87480a9",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 3966,
+      "storage_chunks": 131072,
+      "rows_crossing_chunks": 128,
+      "cp": 32,
+      "dp": 1,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 4,
+      "scheduled_window": 150.0,
+      "first_write": 0.06167483329772949,
+      "last_write": 149.8940987586975,
+      "last_commit": 151.24770092964172,
+      "put_ms": [
+        215.55662155151367,
+        668.1368231773376,
+        804.7930240631102
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 20703084800,
+      "registered_bytes": 85654012160,
+      "registrations": 852,
+      "writer_cpu_seconds": 437.974226808,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "seconds": 33.09160017967224,
+          "read_bytes": {
+            "local": 32314400640,
+            "fast": 31611642240,
+            "slow": 1024884480
+          },
+          "rx_bytes": 157034067659,
+          "verified": 4096,
+          "requests": {
+            "regions": 135038,
+            "batches": 7133,
+            "cpu_seconds": 836.9852638550001
+          },
+          "gib_s": 1.8279643342764833,
+          "host_seconds": [
+            33.09099839255214,
+            31.50610452145338,
+            32.36133212596178,
+            31.95266318693757
+          ],
+          "start_skew_ms": 0.4820823669433594
+        },
+        "zigzag": {
+          "seconds": 33.98104429244995,
+          "read_bytes": {
+            "local": 32314400640,
+            "fast": 31611642240,
+            "slow": 1024884480
+          },
+          "rx_bytes": 157013869310,
+          "verified": 32768,
+          "requests": {
+            "regions": 131072,
+            "batches": 21011,
+            "cpu_seconds": 901.61698063
+          },
+          "gib_s": 1.7801178907858963,
+          "host_seconds": [
+            33.98025928065181,
+            33.78260022029281,
+            33.325104389339685,
+            32.06787380948663
+          ],
+          "start_skew_ms": 0.3647804260253906
+        },
+        "whole": {
+          "seconds": 32.89189434051514,
+          "read_bytes": {
+            "local": 33326138560,
+            "fast": 32594369600,
+            "slow": 1054974080
+          },
+          "rx_bytes": 159060478464,
+          "verified": 4096,
+          "requests": {
+            "regions": 135038,
+            "batches": 7133,
+            "cpu_seconds": 815.3563278830001
+          },
+          "gib_s": 1.8390629699326329,
+          "host_seconds": [
+            32.89125915244222,
+            30.612647142261267,
+            32.44392986595631,
+            32.360970966517925
+          ],
+          "start_skew_ms": 0.3185272216796875
+        }
+      }
+    },
+    "16": {
+      "samples": 512,
+      "min_tokens": 262144,
+      "max_tokens": 524288,
+      "total_tokens": 202971648,
+      "chunks_per_cp": 16,
+      "manifest_bytes": 34986391,
+      "plan_sha256": "317694eb2365bdf59527c575293376d74452be8d42b4de55679b3bc1a87480a9",
+      "micro_batches": 128,
+      "docs_per_batch": 4,
+      "min_batch_tokens": 1219136,
+      "max_batch_tokens": 1964480,
+      "shared_storage_chunks": 3965,
+      "storage_chunks": 262144,
+      "rows_crossing_chunks": 128,
+      "cp": 32,
+      "dp": 1,
+      "pp": 1,
+      "rank_processes": true,
+      "trainer_hosts": 4,
+      "scheduled_window": 150.0,
+      "first_write": 0.061673641204833984,
+      "last_write": 149.957293510437,
+      "last_commit": 151.3161280155182,
+      "put_ms": [
+        223.22368621826172,
+        752.8300285339355,
+        923.3396887779235
+      ],
+      "r3_bytes": 64950927360,
+      "staged_bytes": 20696772480,
+      "registered_bytes": 85647699840,
+      "registrations": 852,
+      "writer_cpu_seconds": 447.556833407,
+      "live_bytes_after_cleanup": 0,
+      "modes": {
+        "routed": {
+          "seconds": 33.53361487388611,
+          "read_bytes": {
+            "local": 32309642240,
+            "fast": 31610088320,
+            "slow": 1031196800
+          },
+          "rx_bytes": 157683152359,
+          "verified": 4096,
+          "requests": {
+            "regions": 266109,
+            "batches": 7172,
+            "cpu_seconds": 899.317290679
+          },
+          "gib_s": 1.8038694939412625,
+          "host_seconds": [
+            33.53288470581174,
+            32.409436997026205,
+            33.089535128325224,
+            31.84050088748336
+          ],
+          "start_skew_ms": 0.4572868347167969
+        },
+        "zigzag": {
+          "seconds": 34.33236050605774,
+          "read_bytes": {
+            "local": 32309642240,
+            "fast": 31610088320,
+            "slow": 1031196800
+          },
+          "rx_bytes": 157705294354,
+          "verified": 32768,
+          "requests": {
+            "regions": 262144,
+            "batches": 22442,
+            "cpu_seconds": 989.810257525
+          },
+          "gib_s": 1.761902298617218,
+          "host_seconds": [
+            33.58667404577136,
+            34.33185799047351,
+            33.323969427496195,
+            30.108793783932924
+          ],
+          "start_skew_ms": 0.3097057342529297
+        },
+        "whole": {
+          "seconds": 33.58648443222046,
+          "read_bytes": {
+            "local": 32817711680,
+            "fast": 32098343680,
+            "slow": 1046840960
+          },
+          "rx_bytes": 158714992216,
+          "verified": 4096,
+          "requests": {
+            "regions": 266109,
+            "batches": 7172,
+            "cpu_seconds": 833.8125691009999
+          },
+          "gib_s": 1.8010299653317723,
+          "host_seconds": [
+            33.585966013371944,
+            31.86167659237981,
+            33.027382139116526,
+            32.200784757733345
+          ],
+          "start_skew_ms": 0.27179718017578125
+        }
+      }
+    }
+  }
+}

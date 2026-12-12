@@ -1,0 +1,242 @@
+{
+  "ample": {
+    "source": "trainer",
+    "targets": [
+      "local",
+      "fast",
+      "slow"
+    ],
+    "payload_bytes": 454662554,
+    "chunk_bytes": [
+      268435456,
+      201326592,
+      134217728,
+      100663296,
+      83886080,
+      67108864,
+      58720256
+    ],
+    "ranks": {
+      "trainer": {
+        "capacity": 268435456,
+        "occupied": 0
+      },
+      "local": {
+        "capacity": 268435456,
+        "occupied": 0
+      },
+      "fast": {
+        "capacity": 268435456,
+        "occupied": 0
+      },
+      "slow": {
+        "capacity": 268435456,
+        "occupied": 0
+      }
+    },
+    "links": [
+      {
+        "src": "trainer",
+        "dst": "local",
+        "latency_ms": 0.15,
+        "mib_s": 3900
+      },
+      {
+        "src": "trainer",
+        "dst": "fast",
+        "latency_ms": 2,
+        "mib_s": 1024
+      },
+      {
+        "src": "trainer",
+        "dst": "slow",
+        "latency_ms": 12,
+        "mib_s": 128
+      },
+      {
+        "src": "local",
+        "dst": "slow",
+        "latency_ms": 4,
+        "mib_s": 1100
+      },
+      {
+        "src": "fast",
+        "dst": "slow",
+        "latency_ms": 2,
+        "mib_s": 1550
+      },
+      {
+        "src": "slow",
+        "dst": "local",
+        "latency_ms": 4,
+        "mib_s": 1100
+      },
+      {
+        "src": "slow",
+        "dst": "fast",
+        "latency_ms": 2,
+        "mib_s": 1550
+      }
+    ]
+  },
+  "limited": {
+    "source": "trainer",
+    "targets": [
+      "local",
+      "fast",
+      "slow"
+    ],
+    "payload_bytes": 454662554,
+    "chunk_bytes": [
+      268435456,
+      201326592,
+      134217728,
+      100663296,
+      83886080,
+      67108864,
+      58720256
+    ],
+    "ranks": {
+      "trainer": {
+        "capacity": 268435456,
+        "occupied": 134217728
+      },
+      "local": {
+        "capacity": 268435456,
+        "occupied": 167772160
+      },
+      "fast": {
+        "capacity": 268435456,
+        "occupied": 134217728
+      },
+      "slow": {
+        "capacity": 268435456,
+        "occupied": 201326592
+      }
+    },
+    "links": [
+      {
+        "src": "trainer",
+        "dst": "local",
+        "latency_ms": 0.15,
+        "mib_s": 3900
+      },
+      {
+        "src": "trainer",
+        "dst": "fast",
+        "latency_ms": 2,
+        "mib_s": 1024
+      },
+      {
+        "src": "trainer",
+        "dst": "slow",
+        "latency_ms": 12,
+        "mib_s": 128
+      },
+      {
+        "src": "local",
+        "dst": "slow",
+        "latency_ms": 4,
+        "mib_s": 1100
+      },
+      {
+        "src": "fast",
+        "dst": "slow",
+        "latency_ms": 2,
+        "mib_s": 1550
+      },
+      {
+        "src": "slow",
+        "dst": "local",
+        "latency_ms": 4,
+        "mib_s": 1100
+      },
+      {
+        "src": "slow",
+        "dst": "fast",
+        "latency_ms": 2,
+        "mib_s": 1550
+      }
+    ]
+  },
+  "tight": {
+    "source": "trainer",
+    "targets": [
+      "local",
+      "fast",
+      "slow"
+    ],
+    "payload_bytes": 454662554,
+    "chunk_bytes": [
+      268435456,
+      201326592,
+      134217728,
+      100663296,
+      83886080,
+      67108864,
+      58720256
+    ],
+    "ranks": {
+      "trainer": {
+        "capacity": 268435456,
+        "occupied": 201326592
+      },
+      "local": {
+        "capacity": 268435456,
+        "occupied": 201326592
+      },
+      "fast": {
+        "capacity": 268435456,
+        "occupied": 201326592
+      },
+      "slow": {
+        "capacity": 268435456,
+        "occupied": 201326592
+      }
+    },
+    "links": [
+      {
+        "src": "trainer",
+        "dst": "local",
+        "latency_ms": 0.15,
+        "mib_s": 3900
+      },
+      {
+        "src": "trainer",
+        "dst": "fast",
+        "latency_ms": 2,
+        "mib_s": 1024
+      },
+      {
+        "src": "trainer",
+        "dst": "slow",
+        "latency_ms": 12,
+        "mib_s": 128
+      },
+      {
+        "src": "local",
+        "dst": "slow",
+        "latency_ms": 4,
+        "mib_s": 1100
+      },
+      {
+        "src": "fast",
+        "dst": "slow",
+        "latency_ms": 2,
+        "mib_s": 1550
+      },
+      {
+        "src": "slow",
+        "dst": "local",
+        "latency_ms": 4,
+        "mib_s": 1100
+      },
+      {
+        "src": "slow",
+        "dst": "fast",
+        "latency_ms": 2,
+        "mib_s": 1550
+      }
+    ]
+  }
+}

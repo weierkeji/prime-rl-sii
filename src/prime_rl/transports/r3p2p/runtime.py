@@ -1,0 +1,309 @@
+"""Adapt the Prime-RL sample lifetime to immutable Mooncake source and relay registrations."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import socket
+import threading
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import msgspec
+import numpy as np
+
+from prime_rl.transports.batch.types import RoutedExperts, SamplerSupport
+
+from .layout import Layout, packed_ranges, zigzag
+from .routing import Link, Router
+from .transport import Pool, Publisher, Region, blocks, relay, select
+
+
+def config():
+    return json.loads(Path(os.environ["PRL_R3_CONFIG"]).read_text())
+
+
+def new_pool(cfg):
+    ip = os.getenv("PRL_NODE_IP") or socket.gethostbyname(socket.gethostname())
+    return Pool(
+        cfg["site"],
+        ip,
+        cfg["capacity_mib"] << 20,
+        cfg.get("protocol", "tcp"),
+        engines=cfg.get("engines", 1),
+        cache_bytes=cfg.get("cache_mib", 0) << 20,
+        peer_protocols=cfg.get("peer_protocols"),
+    )
+
+
+def secret(cfg):
+    return Path(cfg["secret_file"]).read_bytes() if cfg.get("peers") else b""
+
+
+def compress_frames(data, ranges):
+    """One checksummed frame per logical range, concatenated into a single registration."""
+    import pyzstd
+
+    options = {pyzstd.CParameter.compressionLevel: 1, pyzstd.CParameter.checksumFlag: 1}
+    parts, encoded = [], []
+    raw = memoryview(data).cast("B")
+    cursor = 0
+    for offset, size, destination in ranges:
+        frame = pyzstd.compress(raw[offset : offset + size], options)
+        parts.append(frame)
+        encoded.append((cursor, len(frame), destination))
+        cursor += len(frame)
+    return np.frombuffer(b"".join(parts), np.uint8), encoded
+
+
+def decode_frame(frame, expected):
+    import pyzstd
+
+    if pyzstd.get_frame_info(frame).decompressed_size != expected:
+        raise ValueError("unexpected R3 frame length")
+    result = pyzstd.decompress(frame)
+    if len(result) != expected:
+        raise ValueError("incorrect R3 output size")
+    return result
+
+
+class Writer:
+    def __init__(self, cfg):
+        self.cp, self.target = cfg["cp"], cfg["target"]
+        self.stages = cfg.get("stages")
+        self.codec = cfg.get("compression", "none")
+        if self.codec not in ("none", "zstd"):
+            raise ValueError("unknown R3 compression")
+        self.compression_cpu = 0.0
+        self._stats_lock = threading.Lock()
+        self.chunks_per_cp = cfg.get("chunks_per_cp", 2)
+        self.fields = cfg.get("field_targets", {})
+        if set(self.fields) - {"sampler_support", "logprobs"}:
+            raise ValueError("only immutable sampling fields can be offloaded")
+        self.publisher = Publisher(
+            new_pool(cfg), Router(Link(**edge) for edge in cfg["links"]), cfg.get("peers", {}), secret(cfg)
+        )
+
+    def put(self, body):
+        routes = body.routed_experts
+        n, layers, k = routes.shape
+        stages = self.stages or [list(range(layers))]
+        layout = Layout(n, layers, k, routes.dtype, self.cp, stages, self.chunks_per_cp)
+        array = np.frombuffer(routes.data, dtype=routes.dtype).reshape(routes.shape)
+        data = array.view(np.uint8) if stages == [list(range(layers))] else layout.pack(array)
+        targets = self.target if isinstance(self.target, list) else [self.target] * len(stages)
+        ranges = blocks(layout, targets)
+        if self.codec == "zstd":
+            start = time.thread_time()
+            data, ranges = compress_frames(data, ranges)
+            with self._stats_lock:
+                self.compression_cpu += time.thread_time() - start
+        key, leases, original, placed = self.publisher.publish(data, ranges)
+        manifest = dict(layout=asdict(layout), source=list(map(asdict, original)), placed=list(map(asdict, placed)))
+        if self.codec == "zstd":
+            manifest["compression"] = self.codec
+        pins = {"routed_experts": (key, leases)}
+        manifest["fields"] = {}
+        try:
+            for name, dst in self.fields.items():
+                value = getattr(body, name)
+                if value is None:
+                    continue
+                array = np.frombuffer(msgspec.msgpack.encode(value), dtype=np.uint8)
+                size = 4 << 20
+                ranges = ((i, min(size, array.size - i), dst) for i in range(0, array.size, size))
+                pin, hops, _, parts = self.publisher.publish(array, ranges)
+                pins[name] = (pin, hops)
+                manifest["fields"][name] = list(map(asdict, parts))
+        except Exception:
+            self.release(pins)
+            raise
+        return pins, manifest
+
+    def release(self, pins):
+        for pin in pins.values():
+            self.publisher.release(*pin)
+
+    def restore(self, body, entry):
+        pins, manifest = entry
+        fields = {name: self.publisher.pool.live[pins[name][0]] for name in manifest["fields"]}
+        routes = RoutedExperts(*self._routes(pins["routed_experts"][0], manifest))
+        return msgspec.structs.replace(restore_fields(body, fields), routed_experts=routes)
+
+    def _routes(self, key, manifest):
+        layout = Layout(**manifest["layout"])
+        data = self.publisher.pool.live[key]
+        if manifest.get("compression") == "zstd":
+            frames = []
+            cursor = 0
+            for region, (_, expected, _) in zip(
+                manifest["source"], blocks(layout, [None] * len(layout.stages)), strict=True
+            ):
+                end = cursor + region["size"]
+                frames.append(decode_frame(data[cursor:end], expected))
+                cursor = end
+            data = np.frombuffer(b"".join(frames), np.uint8)
+        data = data.view(layout.dtype).reshape(-1)
+        shape = [layout.tokens, layout.layers, layout.topk]
+        if layout.stages == [list(range(layout.layers))]:
+            return data.tobytes(), shape, layout.dtype
+        routes = np.empty(shape, dtype=layout.dtype)
+        pos = 0
+        for ids in layout.stages:
+            size = layout.tokens * len(ids) * layout.topk
+            routes[:, ids, :] = data[pos : pos + size].reshape(layout.tokens, len(ids), layout.topk)
+            pos += size
+        return routes.tobytes(), shape, layout.dtype
+
+
+def detach(body, manifest):
+    fields = {name: b"" if name == "logprobs" else None for name in manifest["fields"]}
+    return msgspec.structs.replace(body, routed_experts=None, **fields)
+
+
+def restore_fields(body, fields):
+    updates = {
+        name: msgspec.msgpack.decode(data, type=SamplerSupport if name == "sampler_support" else bytes)
+        for name, data in fields.items()
+    }
+    return msgspec.structs.replace(body, **updates) if updates else body
+
+
+class Reader:
+    """Each CP/PP consumer independently issues only the READs for its own tensor."""
+
+    def __init__(self, pool, cp_rank, cp_size, pp_rank=0, pp_size=1, order="packed", placement="placed", inflight=2):
+        if order not in ("packed", "zigzag") or placement not in ("source", "placed"):
+            raise ValueError("unknown R3 order or placement")
+        if not 0 <= pp_rank < pp_size or not 0 <= cp_rank < cp_size:
+            raise ValueError("bad parallel rank")
+        self.pool, self.rank, self.cp = pool, cp_rank, cp_size
+        self.pp, self.pp_size, self.order, self.placement = pp_rank, pp_size, order, placement
+        if inflight < 1:
+            raise ValueError("inflight must be positive")
+        self.inflight = inflight
+        self.decode_cpu = 0.0
+        self._lock = threading.Lock()
+        self.read_bytes = 0
+
+    def record_step(self, step, rank, batches):
+        """Optional per-rank receipts for the two-node replay recipe."""
+        if not (directory := os.getenv("PRL_R3_RECEIPTS")):
+            return
+        rows = []
+        for batch in batches:
+            routes = batch.routed_experts
+            if routes is None or routes.shape[0] * self.cp != sum(batch.seq_lens):
+                raise ValueError("missing or unsharded R3 in trainer receipt")
+            rows.append(
+                dict(
+                    shape=routes.shape,
+                    dtype=routes.dtype,
+                    r3_bytes=len(routes.data),
+                    sha256=hashlib.sha256(routes.data).hexdigest(),
+                    longest=max(*batch.sequence_lengths[:-1], batch.sequence_lengths[-1] - batch.padding, 0),
+                )
+            )
+        if not rows or self.read_bytes != sum(r["r3_bytes"] for r in rows):
+            raise ValueError("Mooncake READ byte count does not match rank payloads")
+        receipt = dict(step=step, rank=rank, cp=self.cp, cp_rank=self.rank, rows=rows)
+        path = Path(directory) / f"step-{step}-rank-{rank}.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(receipt))
+        tmp.replace(path)
+        self.read_bytes = 0
+
+    def with_fields(self, body, manifest):
+        fields = {
+            name: self.pool.read([Region(**part) for part in parts]) for name, parts in manifest["fields"].items()
+        }
+        return restore_fields(body, fields)
+
+    def packed(self, lengths, padding, manifests):
+        layouts = [Layout(**m["layout"]) for m in manifests]
+        first = layouts[0]
+        if (
+            len(lengths) != len(layouts)
+            or len(first.stages) != self.pp_size
+            or any(
+                (item.layers, item.topk, item.dtype, item.stages)
+                != (first.layers, first.topk, first.dtype, first.stages)
+                or item.tokens < length
+                for item, length in zip(layouts, lengths)
+            )
+        ):
+            raise ValueError("incompatible packed R3 layouts")
+        if self.order == "zigzag":
+            if padding or any(n % (2 * self.cp) for n in lengths):
+                raise ValueError("zigzag requires documents independently aligned to 2*CP")
+            ranges = ((doc, lo, hi) for doc, n in enumerate(lengths) for lo, hi in zigzag(n, self.cp, self.rank))
+        else:
+            ranges = packed_ranges(lengths, padding, self.cp, self.rank)
+        sources, slices = [], []
+        frames = {}
+        expected_sizes = {}
+        for doc, lo, hi in ranges:
+            parts = [Region(**v) for v in manifests[doc][self.placement]]
+            codec = manifests[doc].get("compression", "none")
+            if codec == "none":
+                raw = select(layouts[doc], parts, self.pp, [(lo, hi)])
+                for region in raw:
+                    slices.append((len(sources), 0, region.size))
+                    sources.append(region)
+            elif codec == "zstd":
+                layout = layouts[doc]
+                chunks = {
+                    (stage, i): (r, size)
+                    for (stage, i, size), r in zip(
+                        ((p, i, size) for p in range(len(layout.stages)) for i, _, _, _, size in layout.chunks(p)),
+                        parts,
+                        strict=True,
+                    )
+                }
+                for p, i, offset, size in layout.spans(self.pp, [(lo, hi)]):
+                    region, expected = chunks[p, i]
+                    # A whole-document frame can cover both halves of a zigzag rank.
+                    if (doc, p, i) not in frames:
+                        frames[doc, p, i] = len(sources)
+                        expected_sizes[len(sources)] = expected
+                        sources.append(region)
+                    slices.append((frames[doc, p, i], offset, size))
+            else:
+                raise ValueError("unknown R3 compression")
+        buf = self.pool.read(sources)
+        if frames:
+            start = time.thread_time()
+            cursor = 0
+            stream = memoryview(buf)
+            decoded = []
+            for index, region in enumerate(sources):
+                frame = stream[cursor : cursor + region.size]
+                cursor += region.size
+                if index in expected_sizes:
+                    frame = memoryview(decode_frame(frame, expected_sizes[index]))
+                decoded.append(frame)
+            buf = b"".join(decoded[index][offset : offset + size] for index, offset, size in slices)
+            with self._lock:
+                self.decode_cpu += time.thread_time() - start
+        shape = [(sum(lengths) + padding) // self.cp, len(first.stages[self.pp]), first.topk]
+        if len(buf) != np.prod(shape) * np.dtype(first.dtype).itemsize:
+            raise ValueError("R3 rank slice length mismatch")
+        with self._lock:
+            self.read_bytes += len(buf)
+        return buf, shape, first.dtype
+
+
+def serve():
+    cfg = config()
+    pool = new_pool(cfg)
+    server = relay(tuple(cfg["peers"][pool.site]), pool, secret(cfg))
+    try:
+        threading.Event().wait()
+    finally:
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    serve()
