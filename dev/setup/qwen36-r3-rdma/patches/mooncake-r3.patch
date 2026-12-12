@@ -128,7 +128,7 @@ index 80a806cd..3928de24 100644
              # Ranks that share a data rank train the same micro batches, so they must drop
              # the same ones even when only one of them failed to fetch.
 diff --git a/src/prime_rl/transports/payload.py b/src/prime_rl/transports/payload.py
-index 322d3326..1275baa7 100644
+index 322d3326..43e22a20 100644
 --- a/src/prime_rl/transports/payload.py
 +++ b/src/prime_rl/transports/payload.py
 @@ -81,6 +81,7 @@ from prime_rl.transports.batch.types import (
@@ -242,7 +242,7 @@ index 322d3326..1275baa7 100644
 
      def trained(self, trained: Trained) -> bool:
          """Whether this server retains trained arrays: only a `RolloutStore` does."""
-@@ -861,11 +903,40 @@ class Materialized:
+@@ -861,11 +903,41 @@ class Materialized:
      """The fetched samples, for `delete_payloads`."""
 
 
@@ -265,7 +265,8 @@ index 322d3326..1275baa7 100644
 -    bodies = dict(zip(urls, pool.map(_fetch, urls)))
 +    p2p = reader is not None and all(
 +        not ref.images and "routed_experts" in ref.fields and not ref.url.startswith("file://")
-+        for plan in plans for ref in plan.samples
++        for plan in plans
++        for ref in plan.samples
 +    )
 +    if p2p:
 +        entries = dict(zip(urls, pool.map(_descriptor, urls)))
@@ -286,7 +287,7 @@ index 322d3326..1275baa7 100644
      built = [
          [
              build_sample(body, ref, plan) if (body := bodies[sample_url(ref)]) is not None else None
-@@ -890,6 +961,11 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
+@@ -890,6 +962,11 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
          if plan.dummy:
              micro_batch = make_dummy_batch(micro_batch)
          assert_token_arrays_aligned(micro_batch)

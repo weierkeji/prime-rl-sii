@@ -925,7 +925,8 @@ def materialize_micro_batches(
     urls = sorted({sample_url(ref) for plan in plans for ref in plan.samples})
     p2p = reader is not None and all(
         not ref.images and "routed_experts" in ref.fields and not ref.url.startswith("file://")
-        for plan in plans for ref in plan.samples
+        for plan in plans
+        for ref in plan.samples
     )
     if p2p:
         entries = dict(zip(urls, pool.map(_descriptor, urls)))

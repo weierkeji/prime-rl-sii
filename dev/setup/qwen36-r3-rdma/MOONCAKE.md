@@ -1,5 +1,7 @@
 # Mooncake R3 over P2P
 
+[CPU measurement receipts](cpu-results.json) include per-mode timings, R3 byte counts, receive-interface counters and write latencies. The `processes` and `cp32` sections use independent rank processes. The `threaded` section shares one interpreter. The `overlap` section measures concurrent publication and consumption.
+
 ## Where placement happens
 
 The experiment uses the Mooncake Transfer Engine directly. In the [Python binding](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-integration/transfer_engine/transfer_engine_py.cpp#L699) a batch READ takes a peer session and address ranges. [P2PHANDSHAKE](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-transfer-engine/src/transfer_metadata.cpp#L100-L104) exchanges metadata between peers. [Store master replica allocation](https://github.com/kvcache-ai/Mooncake/blob/v0.3.7.post2/mooncake-store/src/master_service.cpp#L383-L393) applies to Store puts. It is outside the call path of these registered-memory transfers. The same separation holds in [0.3.10.post2](https://github.com/kvcache-ai/Mooncake/blob/v0.3.10.post2/mooncake-transfer-engine/src/transfer_metadata.cpp#L143-L148). Use the stock wheel.
