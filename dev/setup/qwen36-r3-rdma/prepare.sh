@@ -35,3 +35,12 @@ apply_tree() {
 apply_tree sparse-weight-broadcast.patch "$upstream_tree"
 apply_tree qwen-sync-r3.patch "$run_tree"
 echo "Prepared runtime $run_tree at $runtime"
+
+if [[ ${PRL_PREPARE_MOONCAKE:-0} == 1 ]]; then
+    git -C "$runtime" apply --index "$here/patches/mooncake-r3.patch"
+    dest=src/prime_rl/transports/r3p2p
+    mkdir -p "$runtime/$dest"
+    cp "$repository/$dest"/*.py "$runtime/$dest/"
+    git -C "$runtime" add "$dest"
+    echo "Prepared Mooncake runtime $(git -C "$runtime" write-tree)"
+fi

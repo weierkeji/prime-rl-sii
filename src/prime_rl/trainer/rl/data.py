@@ -1,3 +1,4 @@
+import os
 import queue
 import threading
 import time
@@ -28,6 +29,8 @@ from prime_rl.transports.payload import (
     materialize_micro_batches,
     require_rollout_store,
 )
+from prime_rl.transports.r3p2p.runtime import Reader, new_pool
+from prime_rl.transports.r3p2p.runtime import config as r3_config
 from prime_rl.utils.logger import format_time, get_logger
 
 
@@ -251,6 +254,7 @@ class PreparedStep:
     urls: list[str]
     ahead: bool
     """Prepared before the trainer took the step, while it trained the one before."""
+    fetch_error: Exception | None = None
 
 
 class StepPrefetcher:
@@ -324,7 +328,15 @@ class DataLoader:
         seq_len: int,
         pad_to_multiple_of: int,
         bin_cost: Callable[[Sequence[int]], int],
+        cp_rank: int = 0,
+        cp_size: int = 1,
+        pp_rank: int = 0,
+        pp_size: int = 1,
     ):
+        self.reader = None
+        if os.getenv("PRL_R3_CONFIG") and not config.retain:
+            cfg = r3_config()
+            self.reader = Reader(new_pool(cfg), cp_rank, cp_size, pp_rank, pp_size, inflight=cfg.get("inflight", 2))
         self.world = get_world()
         self.seq_len = seq_len
         self.pad_to_multiple_of = pad_to_multiple_of
@@ -334,7 +346,7 @@ class DataLoader:
         """The digest of the last step's plans for every data rank (`plan_digest`)."""
 
         non_dp_world_size = self.world.world_size // dp_world_size
-        dp_rank = self.world.rank // non_dp_world_size
+        dp_rank = (self.world.rank // cp_size) % dp_world_size if self.reader else self.world.rank // non_dp_world_size
         self.dp_rank = dp_rank
         self.dp_world_size = dp_world_size
         self.payload_pool = ThreadPoolExecutor(32, thread_name_prefix="payload")
@@ -364,6 +376,7 @@ class DataLoader:
 
     def get_batch(self) -> list[TensorMicroBatch]:
         prepared = self.prefetcher.next()
+        self.fetch_error = prepared.fetch_error
         self.step = prepared.step
         self.plan_digest = prepared.digest
         self.failed_micro_batches, self.unbuildable_micro_batches = prepared.failed, prepared.unbuildable
@@ -393,7 +406,16 @@ class DataLoader:
             f"in {format_time(time.perf_counter() - start)}"
         )
         start = time.perf_counter()
-        materialized = materialize_micro_batches(plans, self.payload_pool)
+        try:
+            materialized = materialize_micro_batches(plans, self.payload_pool, self.reader)
+            if self.reader is not None:
+                self.reader.record_step(step, self.world.rank, materialized.micro_batches)
+        except Exception as exc:
+            if self.reader is None:
+                raise
+            # Preserve the original failure and join the same digest collective as
+            # successful ranks. Never delete registrations after an ambiguous READ.
+            return PreparedStep(step, plan_digest(plans_per_rank), [], [], [], [], ahead, fetch_error=exc)
         get_logger().debug(
             f"Fetched the samples of {len(materialized.micro_batches)} micro batches of step {step} "
             f"in {format_time(time.perf_counter() - start)}"

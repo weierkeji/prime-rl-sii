@@ -105,7 +105,13 @@ if (( role == 1 )); then
         if [[ -d "$run_dir/$directory" ]]; then rmdir "$run_dir/$directory"; fi
         ln -s "$PRL_LOCAL_DIR/$directory" "$run_dir/$directory"
     done
-    export PRL_RDMA_PAYLOAD_ENDPOINT=http://127.0.0.1:19487/sample
+    if [[ -n ${PRL_R3_CONFIG:-} ]]; then
+        unset PRL_RDMA_PAYLOAD_ENDPOINT
+        export PRL_R3_RECEIPTS="$state/r3-receipts"
+        mkdir "$PRL_R3_RECEIPTS"
+    else
+        export PRL_RDMA_PAYLOAD_ENDPOINT=http://127.0.0.1:19487/sample
+    fi
     echo ready > "$state/config-ready"
 fi
 await_file "$state/config-ready"

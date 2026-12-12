@@ -375,6 +375,10 @@ def train(config: TrainerConfig):
             if config.data.pad_to_seq_len
             else rl_micro_batch_multiple(config.model),
             bin_cost=get_perf_counter(model).flop_counter,
+            cp_rank=parallel_dims.world_mesh["cp"].get_local_rank() if parallel_dims.cp_enabled else 0,
+            cp_size=parallel_dims.cp,
+            pp_rank=parallel_dims.world_mesh["pp"].get_local_rank() if parallel_dims.pp_enabled else 0,
+            pp_size=parallel_dims.pp,
         )
     logger.debug(f"Initialized data loader in {format_time(time.perf_counter() - t0)}")
 
@@ -396,6 +400,8 @@ def train(config: TrainerConfig):
     start_step = progress.step
     # One rank per data rank releases its micro batches' arrays.
     is_data_master = world.rank % (world.world_size // parallel_dims.get_mesh("dp").size()) == 0
+    if not config.data.fake and dataloader.reader is not None:
+        is_data_master = dataloader.reader.rank == dataloader.reader.pp == 0
     # A trainer restarted on its own trains the retained steps again, and inference already
     # serves the policies they produced: publish only what it has not finished publishing.
     published = -1
@@ -549,7 +555,10 @@ def train(config: TrainerConfig):
                 seq_lens_are_pre_shard = True
                 labels = shard_for_cp(labels, cp_rank=cp_rank, cp_world_size=cp_size)
                 if routed_experts is not None and not defer_vlm_cp_to_model:
-                    routed_experts = shard_for_cp(routed_experts, cp_rank=cp_rank, cp_world_size=cp_size)
+                    if routed_experts.shape[1] != input_ids.shape[1]:
+                        routed_experts = shard_for_cp(routed_experts, cp_rank=cp_rank, cp_world_size=cp_size)
+                    if routed_experts.shape[1] != input_ids.shape[1]:
+                        raise ValueError("R3 does not match the local CP input")
                 if label_support is not None:
                     # The LM head consumes the support after any deferred VLM sharding, so
                     # it must follow the label shard rather than the input shard.
@@ -763,9 +772,13 @@ def train(config: TrainerConfig):
         if not config.data.fake:
             # Every rank plans the step from the same samples, so all plan the same; ranks that
             # did not would run collectives of different sizes and hang, so they stop here.
-            digests = torch.tensor([dataloader.plan_digest, -dataloader.plan_digest], device="cuda")
+            expected = [dataloader.plan_digest, -dataloader.plan_digest]
+            digests = torch.tensor([*expected, int(dataloader.fetch_error is not None)], device="cuda")
             dist.all_reduce(digests, op=dist.ReduceOp.MAX)
-            if digests.tolist() != [dataloader.plan_digest, -dataloader.plan_digest]:
+            *observed, fetch_failed = digests.tolist()
+            if fetch_failed:
+                raise RuntimeError(f"P2P payload fetch failed on step {progress.step}") from dataloader.fetch_error
+            if observed != expected:
                 raise RuntimeError(f"Trainer ranks planned step {progress.step} differently")
             # Ranks that share a data rank train the same micro batches, so they must drop
             # the same ones even when only one of them failed to fetch.

@@ -81,6 +81,7 @@ from prime_rl.transports.batch.types import (
     SamplerSupport,
     TrainingSample,
 )
+from prime_rl.transports.r3p2p.runtime import Reader, Writer, config, detach
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import confined, is_file_name
 
@@ -196,6 +197,8 @@ class PayloadServer:
 
     def __init__(self, bind_host: str, url_host: str | None = None):
         self.blobs: dict[str, bytes] = {}
+        self.r3 = Writer(config()) if os.getenv("PRL_R3_CONFIG") and type(self) is PayloadServer else None
+        self.registrations = {}
         self.persisted: dict[str, Path] = {}
         """Where each blob was last persisted, so the next checkpoint links that file."""
         self.lock = threading.Lock()
@@ -203,7 +206,11 @@ class PayloadServer:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                blob = server.get(self.path.lstrip("/"))
+                key = self.path.lstrip("/")
+                if self.headers.get("X-Prime-R3") == "1":
+                    blob = server.descriptor(key)
+                else:
+                    blob = server.get(key)
                 self.send_response(200 if blob is not None else 404)
                 self.send_header("Content-Length", str(len(blob or b"")))
                 self.end_headers()
@@ -254,26 +261,54 @@ class PayloadServer:
         self.url = f"http://{url_host or bind_host}:{self.http.server_port}"
 
     def put(self, key: str, blob: bytes) -> None:
+        entry = None
+        if self.r3 is not None:
+            body = _decoder.decode(blob)
+            if body.routed_experts is not None:
+                entry = self.r3.put(body)
+                blob = _encoder.encode(detach(body, entry[1]))
         with self.lock:
+            if self.r3 is not None and key in self.blobs:
+                if entry is not None:
+                    self.r3.release(entry[0])
+                raise ValueError(f"duplicate live sample {key}")
+            if entry is not None:
+                self.registrations[key] = entry
             self.blobs[key] = blob
+
+    def descriptor(self, key: str) -> bytes | None:
+        with self.lock:
+            if key not in self.registrations:
+                return None
+            return msgspec.msgpack.encode((self.blobs[key], self.registrations[key][1]))
 
     def replace(self, key: str, blob: bytes) -> bool:
         """Rewrite a kept blob; one freed meanwhile stays freed. Whether it was still kept."""
         with self.lock:
             if key not in self.blobs:
                 return False
+            if key in self.registrations:
+                blob = _encoder.encode(detach(_decoder.decode(blob), self.registrations[key][1]))
             self.blobs[key] = blob
+            self.persisted.pop(key, None)
             return True
 
     def set_advantages(self, key: str, values: bytes) -> bool:
         """Credit a kept sample per token (`credited_body`). Whether it was still kept."""
-        blob = self.get(key)
+        if self.r3 is not None:
+            with self.lock:
+                blob = self.blobs.get(key)
+        else:
+            blob = self.get(key)
         return blob is not None and self.replace(key, credited_body(blob, values, key))
 
     def delete(self, key: str) -> None:
         with self.lock:
             self.blobs.pop(key, None)
             self.persisted.pop(key, None)
+            entry = self.registrations.pop(key, None)
+        if entry is not None:
+            self.r3.release(entry[0])
 
     def persist(self, directory: str, keys: list[str]) -> list[str]:
         """Write the blobs `keys` name to `<directory>/<key>` and return the keys
@@ -291,7 +326,7 @@ class PayloadServer:
     def persist_blob(self, key: str, path: Path) -> bool:
         """Make `path` hold the blob `key`; False if this server does not hold it."""
         with self.lock:
-            blob, previous = self.blobs.get(key), self.persisted.get(key)
+            blob, previous = self._full(key), self.persisted.get(key)
         if blob is None:
             return False
         if previous is None or not link_or_copy(previous, path):
@@ -305,7 +340,14 @@ class PayloadServer:
 
     def get(self, key: str) -> bytes | None:
         with self.lock:
-            return self.blobs.get(key)
+            return self._full(key)
+
+    def _full(self, key: str) -> bytes | None:
+        # Persist self-contained bytes, never ephemeral addresses.
+        blob = self.blobs.get(key)
+        if key not in self.registrations:
+            return blob
+        return _encoder.encode(self.r3.restore(_decoder.decode(blob), self.registrations[key]))
 
     def trained(self, trained: Trained) -> bool:
         """Whether this server retains trained arrays: only a `RolloutStore` does."""
@@ -867,11 +909,40 @@ class Materialized:
     """The fetched samples, for `delete_payloads`."""
 
 
-def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecutor) -> Materialized:
+def _descriptor(url):
+    request = urllib.request.Request(url, headers={"X-Prime-R3": "1"})
+    with _opener.open(request, timeout=60) as response:
+        blob, manifest = msgspec.msgpack.decode(response.read())
+    return _decoder.decode(blob), manifest
+
+
+def materialize_micro_batches(
+    plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, reader: Reader | None = None
+) -> Materialized:
     """Fetch the plans' sample bodies and build their micro batches. Never raises for a sample
-    that could not be fetched: every data rank must reach the step's next collective."""
+    that could not be fetched through the legacy HTTP path. P2P errors are fatal because
+    replay cannot substitute a stale or partial registration."""
     urls = sorted({sample_url(ref) for plan in plans for ref in plan.samples})
-    bodies = dict(zip(urls, pool.map(_fetch, urls)))
+    p2p = reader is not None and all(
+        not ref.images and "routed_experts" in ref.fields and not ref.url.startswith("file://")
+        for plan in plans for ref in plan.samples
+    )
+    if p2p:
+        entries = dict(zip(urls, pool.map(_descriptor, urls)))
+        bodies = {url: reader.with_fields(*entry) for url, entry in entries.items()}
+        manifests_by_url = {url: entry[1] for url, entry in entries.items()}
+        del entries
+
+        def read_plan(plan):
+            manifests = [manifests_by_url[sample_url(ref)] for ref in plan.samples]
+            lengths = [ref.num_tokens for ref in plan.samples]
+            return RoutedExperts(*reader.packed(lengths, plan.padding, manifests))
+
+        # Keep a bounded number of independent rank reads in flight while the
+        # trainer packs the other token streams. Consume results in planner order.
+        pending = {i: pool.submit(read_plan, plan) for i, plan in enumerate(plans[: reader.inflight])}
+    else:
+        bodies = dict(zip(urls, pool.map(_fetch, urls)))
     built: list[list[TrainingSample | None]] = [
         [
             build_sample(body, ref, plan) if (body := bodies[sample_url(ref)]) is not None else None
@@ -909,6 +980,11 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
         if plan.dummy:
             micro_batch = make_dummy_batch(micro_batch)
         assert_token_arrays_aligned(micro_batch)
+        if p2p:
+            micro_batch.routed_experts = pending.pop(index).result()
+            following = index + reader.inflight
+            if following < len(plans):
+                pending[following] = pool.submit(read_plan, plans[following])
         result.micro_batches.append(micro_batch)
     if result.failed:
         get_logger().warning(f"Could not fetch the samples of {len(result.failed)} micro batches")

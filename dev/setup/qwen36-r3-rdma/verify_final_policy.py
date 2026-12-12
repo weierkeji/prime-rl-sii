@@ -48,11 +48,24 @@ deltas = [event for event in weights if event["version"] != "step_0"]
 if len(weights) != target + 1 or any(not re.fullmatch("[0-9a-f]{64}", e.get("expert_sha256", "")) for e in deltas):
     raise RuntimeError("Missing eight-rank expert checksum or duplicate RDMA policy version")
 samples = [event for event in events if event["event"] == "sample_rdma"]
+p2p = bool(os.environ.get("PRL_R3_CONFIG"))
+if p2p:
+    if samples:
+        raise RuntimeError("Unexpected relay sample on the Mooncake path")
+    directory = args.relay_log.parent / "r3-receipts"
+    for step in range(target):
+        for rank in range(8):
+            record = json.loads((directory / f"step-{step}-rank-{rank}.json").read_text())
+            if (record["step"], record["rank"], record["cp"], record["cp_rank"]) != (step, rank, 4, rank % 4):
+                raise RuntimeError("Incorrect Mooncake rank receipt")
+            if not record["rows"]:
+                raise RuntimeError("Missing Mooncake rank READs")
+            samples.extend(record["rows"])
 if not samples or any(
     e["shape"] != [e["r3_bytes"] // 320, 40, 8] or e["dtype"] != "uint8" or e["r3_bytes"] <= 0 or e["r3_bytes"] % 320
     for e in samples
 ):
-    raise RuntimeError("Incomplete RDMA route information in the training samples")
+    raise RuntimeError("Incomplete route information in the training samples")
 unique_samples = {e["sha256"]: e for e in samples}
 result = dict(
     complete=True,
@@ -66,6 +79,11 @@ result = dict(
     route_bytes=sum(e["r3_bytes"] for e in samples),
     unique_route_bytes=sum(e["r3_bytes"] for e in unique_samples.values()),
 )
+if p2p:
+    # The unit of a Mooncake receipt is a local, padded microbatch slice.
+    result["rank_reads"] = result.pop("sample_transfers")
+    result["unique_rank_slices"] = result.pop("unique_samples")
+    result["transport"] = "mooncake"
 if os.environ.get("PRL_POLICY_ORIGIN") == "original" and os.environ.get("PRL_EXPECTED_CONTEXT") == "83968":
     run_dir = args.record.parents[2]
     resolved = run_dir / "configs/latest/resolved"
@@ -101,7 +119,7 @@ if os.environ.get("PRL_POLICY_ORIGIN") == "original" and os.environ.get("PRL_EXP
         baseline_rdma_bytes=baseline["bytes"],
         engine_r3_probe_bytes=probe["r3_bytes"],
         engine_r3_route_sha256=probe["route_sha256"],
-        longest_training_sequence=max(e["shape"][0] for e in samples),
+        longest_training_sequence=max(e.get("longest", e["shape"][0]) for e in samples),
     )
 sync_rows = [json.loads(line) for line in (args.record.parent / "sync-batches.jsonl").read_text().splitlines()]
 if [row["step"] for row in sync_rows] != list(range(1, target + 1)):
@@ -125,4 +143,5 @@ result.update(
 tmp = args.record.with_suffix(".tmp")
 tmp.write_text(json.dumps(result, indent=2) + "\n")
 tmp.replace(args.record)
-print(f"Verified final policy on {len(urls)} engines and {len(samples)} RDMA sample transfers", flush=True)
+unit = "Mooncake rank reads" if p2p else "RDMA sample transfers"
+print(f"Verified final policy on {len(urls)} engines and {len(samples)} {unit}", flush=True)
