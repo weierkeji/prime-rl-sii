@@ -53,7 +53,7 @@ if p2p:
     if samples:
         raise RuntimeError("Unexpected relay sample on the Mooncake path")
     directory = args.relay_log.parent / "r3-receipts"
-    for step in range(target):
+    for step in range(1, target + 1):
         for rank in range(8):
             record = json.loads((directory / f"step-{step}-rank-{rank}.json").read_text())
             if (record["step"], record["rank"], record["cp"], record["cp_rank"]) != (step, rank, 4, rank % 4):
