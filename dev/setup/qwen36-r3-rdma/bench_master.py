@@ -13,11 +13,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import topp_fixture
 from variable_r3 import lengths, routes
 
 from prime_rl.transports.r3p2p.placement import Client
-from prime_rl.transports.r3p2p.runtime import Reader, Writer, new_pool
+from prime_rl.transports.r3p2p.runtime import SORTED_ZSTD, Reader, Writer, new_pool
 from prime_rl.transports.r3p2p.transport import relay
 
 IP = "127.0.0.1"
@@ -39,6 +40,8 @@ def replay(cfg, key, args):
     tokens = lengths(args.samples, 512 * 1024)
     order = list(range(args.samples))
     random.Random(4085).shuffle(order)
+    if args.support_compression is not None:
+        cfg = dict(cfg, support_compression=args.support_compression)
     writers = [
         Writer(
             dict(
@@ -48,7 +51,6 @@ def replay(cfg, key, args):
                 target="train",
                 capacity_mib=28672,
                 compression=args.compression,
-                support_compression=args.support_compression or args.compression,
                 zstd_workers=args.zstd_workers,
                 chunks_per_cp=1 if args.uncut else args.multiplier,
             )
@@ -63,7 +65,7 @@ def replay(cfg, key, args):
         samples=args.samples,
         cp=32,
         codec=args.compression,
-        support_codec=args.support_compression or args.compression,
+        support_codec=writers[0].support_codec,
         zstd_workers=args.zstd_workers,
         chunks_per_sample=1 if args.uncut else 32 * args.multiplier,
         multiplier=None if args.uncut else args.multiplier,
@@ -88,7 +90,8 @@ def replay(cfg, key, args):
         routes_body = None
         if args.payload != "topp":
             a = routes(i, tokens[i])
-            checks = [hashlib.sha256(chunk).digest() for chunk in a.reshape(64, -1)]
+            expected = np.sort(a, axis=-1) if args.compression == SORTED_ZSTD else a
+            checks = [hashlib.sha256(chunk).digest() for chunk in expected.reshape(64, -1)]
             routes_body = SimpleNamespace(shape=a.shape, dtype="uint8", data=memoryview(a))
         if args.payload != "r3":
             masks, support_checks = topp_fixture.generate(i, tokens, args.order)
@@ -185,7 +188,7 @@ def main():
     parser.add_argument("--binary", required=True)
     parser.add_argument("--samples", type=int, default=512)
     parser.add_argument("--relay-mib", type=int, default=1024)
-    parser.add_argument("--compression", choices=["none", "zstd"], default="none")
+    parser.add_argument("--compression", choices=["none", "zstd", SORTED_ZSTD], default="none")
     parser.add_argument("--support-compression", choices=["none", "zstd"])
     parser.add_argument("--multiplier", type=int, default=2)
     parser.add_argument("--uncut", action="store_true", help="single-frame support read in full by every CP rank")

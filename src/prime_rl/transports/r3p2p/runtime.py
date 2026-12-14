@@ -25,6 +25,8 @@ from .routing import Link, Router
 from .support import label_ranges, pack_support, read_support
 from .transport import Pool, Publisher, Region, blocks, relay, select
 
+SORTED_ZSTD = "zstd_layer_sorted"
+
 
 def config():
     return json.loads(Path(os.environ["PRL_R3_CONFIG"]).read_text())
@@ -127,8 +129,8 @@ class Writer:
         self.cp, self.target = cfg["cp"], cfg["target"]
         self.stages = cfg.get("stages")
         self.codec = cfg.get("compression", "none")
-        self.support_codec = cfg.get("support_compression", self.codec)
-        codecs = {self.codec, self.support_codec}
+        self.support_codec = cfg.get("support_compression", self.tensor_codec)
+        codecs = {self.tensor_codec, self.support_codec}
         if codecs - {"none", "zstd"}:
             raise ValueError("unknown R3 compression")
         self.compressor = FrameCompressor(cfg.get("zstd_workers", 1)) if "zstd" in codecs else None
@@ -144,8 +146,13 @@ class Writer:
             secret(cfg),
         )
 
+    @property
+    def tensor_codec(self):
+        """Only routed experts can change slot order."""
+        return "zstd" if self.codec == SORTED_ZSTD else self.codec
+
     def _publish(self, data, ranges, codec):
-        if codec == "zstd":
+        if codec in ("zstd", SORTED_ZSTD):
             data, ranges, cpu = self.compressor.encode(data, ranges)
             with self._stats_lock:
                 self.compression_cpu += cpu
@@ -158,7 +165,10 @@ class Writer:
         stages = self.stages or [list(range(layers))]
         layout = Layout(n, layers, k, routes.dtype, self.cp, stages, self.chunks_per_cp)
         array = np.frombuffer(routes.data, dtype=routes.dtype).reshape(routes.shape)
-        data = array.view(np.uint8) if stages == [list(range(layers))] else layout.pack(array)
+        if self.codec == SORTED_ZSTD:
+            data = layout.pack_layer_sorted(array, self.compressor.pool)
+        else:
+            data = array.view(np.uint8) if stages == [list(range(layers))] else layout.pack(array)
         targets = self.target if isinstance(self.target, list) else [self.target] * len(stages)
         ranges = blocks(layout, targets)
         pin, meta = self._publish(data, ranges, self.codec)
@@ -166,7 +176,7 @@ class Writer:
 
     def _tensor(self, tensor, dst, tokens=None):
         data, ranges, meta = tensors.pack_tensor(tensor, self.cp, self.chunks_per_cp, dst, tokens)
-        pin, locations = self._publish(data, ranges, self.codec)
+        pin, locations = self._publish(data, ranges, self.tensor_codec)
         return pin, dict(**meta, **locations)
 
     def revise(self, entry, body):
@@ -281,16 +291,19 @@ class Writer:
     def _routes(self, key, manifest):
         layout = Layout(**manifest["layout"])
         data = self.publisher.pool.live[key]
-        if manifest.get("compression") == "zstd":
+        codec = manifest.get("compression", "none")
+        if codec in ("zstd", SORTED_ZSTD):
             frames = []
             cursor = 0
-            for region, (_, expected, _) in zip(
-                manifest["source"], blocks(layout, [None] * len(layout.stages)), strict=True
-            ):
+            chunks = blocks(layout, range(len(layout.stages)))
+            for region, (_, expected, pp) in zip(manifest["source"], chunks, strict=True):
                 end = cursor + region["size"]
-                frames.append(decode_frame(data[cursor:end], expected))
+                raw = decode_frame(data[cursor:end], expected)
+                frames.append(layout.unpack_layer_frame(pp, raw) if codec == SORTED_ZSTD else raw)
                 cursor = end
             data = np.frombuffer(b"".join(frames), np.uint8)
+        elif codec != "none":
+            raise ValueError("unknown R3 compression")
         data = data.view(layout.dtype).reshape(-1)
         shape = [layout.tokens, layout.layers, layout.topk]
         if layout.stages == [list(range(layout.layers))]:
@@ -485,7 +498,7 @@ class Reader:
         dynamic = self.placement == "placed" and getattr(self.pool, "master", None) is not None
         originals = []
         frames = {}
-        expected_sizes = {}
+        frame_specs = {}
         inline = False
         for doc, lo, hi in ranges:
             if "inline_routes" in manifests[doc]:
@@ -506,7 +519,7 @@ class Reader:
                 for region in raw:
                     slices.append((len(sources), 0, region.size))
                     sources.append(region)
-            elif codec == "zstd":
+            elif codec in ("zstd", SORTED_ZSTD):
                 layout = layouts[doc]
                 chunks = {
                     (stage, i): (r, size, idx)
@@ -523,7 +536,7 @@ class Reader:
                     # A whole-document frame can cover both halves of a zigzag rank.
                     if (doc, p, i) not in frames:
                         frames[doc, p, i] = len(sources)
-                        expected_sizes[len(sources)] = expected
+                        frame_specs[len(sources)] = (expected, layout if codec == SORTED_ZSTD else None)
                         sources.append(region)
                         if dynamic:
                             originals.append(replicas[idx])
@@ -541,8 +554,11 @@ class Reader:
             for index, region in enumerate(sources):
                 frame = stream[cursor : cursor + region.size]
                 cursor += region.size
-                if index in expected_sizes:
-                    frame = memoryview(decode_frame(frame, expected_sizes[index]))
+                if index in frame_specs:
+                    expected, sorted_layout = frame_specs[index]
+                    frame = memoryview(decode_frame(frame, expected))
+                    if sorted_layout is not None:
+                        frame = sorted_layout.unpack_layer_frame(self.pp, frame)
                 decoded.append(frame)
             buf = b"".join(
                 offset if index is None else decoded[index][offset : offset + size] for index, offset, size in slices

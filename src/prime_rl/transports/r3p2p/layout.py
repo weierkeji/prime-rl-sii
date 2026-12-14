@@ -7,6 +7,42 @@ from dataclasses import dataclass
 import numpy as np
 
 
+def _sort_experts(rows, destination):
+    """Write [layer, token, expert] without changing the rollout tensor."""
+    if rows.shape[-1] != 8:
+        destination[:] = rows.swapaxes(0, 1)
+        destination.sort(axis=-1)
+        return
+    # A fixed sorting network compares the same two slots across all token/layer pairs.
+    slots = rows.transpose(2, 0, 1).copy()
+    low = np.empty_like(slots[0])
+    for i, j in (
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7),
+        (2, 4),
+        (3, 5),
+        (1, 4),
+        (3, 6),
+        (1, 2),
+        (3, 4),
+        (5, 6),
+    ):
+        np.minimum(slots[i], slots[j], out=low)
+        np.maximum(slots[i], slots[j], out=slots[j])
+        slots[i] = low
+    destination[:] = slots.transpose(2, 1, 0)
+
+
 def cuts(length: int, cp: int, multiplier: int = 2) -> list[int]:
     if length < 0 or cp < 1 or not isinstance(multiplier, int) or multiplier < 1:
         raise ValueError("invalid length, CP degree or chunk multiplier")
@@ -82,6 +118,35 @@ class Layout:
                 np.take(routes, ids, axis=1, out=dest, mode="clip")
             pos += count
         return flat.view(np.uint8)
+
+    def pack_layer_sorted(self, routes, executor=None):
+        """Each independently readable CP frame stores its own sorted [L, T, K] array."""
+        if routes.shape != (self.tokens, self.layers, self.topk) or routes.dtype != np.dtype(self.dtype):
+            raise ValueError("route shape or dtype mismatch")
+        packed = np.empty(routes.nbytes, dtype=np.uint8)
+
+        def pack_frame(job):
+            pp, (_, lo, hi, offset, size) = job
+            ids = self.stages[pp]
+            rows = routes[lo:hi]
+            if list(ids) != list(range(self.layers)):
+                rows = np.take(rows, ids, axis=1)
+            dest = packed[offset : offset + size].view(self.dtype).reshape(len(ids), hi - lo, self.topk)
+            _sort_experts(rows, dest)
+
+        jobs = ((pp, chunk) for pp in range(len(self.stages)) for chunk in self.chunks(pp))
+        if executor is None:
+            for job in jobs:
+                pack_frame(job)
+        else:
+            list(executor.map(pack_frame, jobs))
+        return packed
+
+    def unpack_layer_frame(self, pp, frame):
+        """Restore token-major offsets for CP slicing, retaining ascending expert order."""
+        row_bytes = np.dtype(self.dtype).itemsize * self.topk
+        rows = np.frombuffer(frame, dtype=f"V{row_bytes}").reshape(len(self.stages[pp]), -1)
+        return memoryview(rows.T.copy()).cast("B")
 
     def spans(self, pp, intervals):
         """(stage, chunk, byte offset within chunk, bytes) in consumer order."""

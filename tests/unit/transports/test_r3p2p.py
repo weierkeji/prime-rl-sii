@@ -66,6 +66,25 @@ def test_zigzag_pp_exact_cover(n, cp):
     assert np.all(reads == 1)
 
 
+@pytest.mark.parametrize("k,dtype", [(8, "uint8"), (3, "int16")])
+def test_layer_sorted_frames_preserve_token_and_layer_membership(k, dtype):
+    layout = Layout(257, 5, k, dtype, 4, ((2, 0), (4, 1, 3)), chunks_per_cp=4)
+    raw = np.random.default_rng(12).integers(256, size=(257, 5, k), dtype=dtype)
+    if k == 8:
+        # All binary inputs suffice to verify a sorting network.
+        raw[:256, 0] = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1)
+    raw.flags.writeable = False
+    with ThreadPoolExecutor(4) as pool:
+        packed = layout.pack_layer_sorted(raw, pool)
+    assert packed.tobytes() == layout.pack_layer_sorted(raw).tobytes()
+    for pp, layers in enumerate(layout.stages):
+        for _, lo, hi, offset, size in layout.chunks(pp):
+            expected = np.sort(raw[lo:hi, layers, :], axis=-1)
+            frame = packed[offset : offset + size]
+            assert frame.tobytes() == expected.swapaxes(0, 1).tobytes()
+            assert layout.unpack_layer_frame(pp, frame) == expected.tobytes()
+
+
 @pytest.mark.parametrize("lengths,pad,cp", [([17, 13, 9], 1, 4), ([2, 1], 13, 8), ([5, 1, 10], 0, 2)])
 def test_real_packing_layout_with_truncation_and_tiled_padding(lengths, pad, cp):
     docs = [np.arange(n + 3) + i * 100 for i, n in enumerate(lengths)]

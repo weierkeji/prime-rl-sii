@@ -371,9 +371,34 @@ run_r3_cpu bench_r3.py "$zstd_one" --trainers "$trainers" --rank-processes --fou
 
 ## Optional per-chunk zstd
 
-Set `"compression":"zstd"` in a producer's `PRL_R3_CONFIG`. Default `"none"` enables exact byte subranges for routed experts. Ragged support always uses complete frames. Readers recognize the codec in each manifest, so both representations may coexist within a batch. Both routed experts and sampler support use the sparse delta codec settings in the parent experiment (pyzstd level 1 with frame checksums). The parent R3 path sent uncompressed routes.
+Set `"compression":"zstd"` in a producer's `PRL_R3_CONFIG` for checksummed level 1 frames that preserve expert order. The default `"none"` enables exact byte subranges for routed experts. Ragged support always uses complete frames. Readers recognize the codec in each manifest, so different representations may coexist within a batch.
 
 Each stage is cut in token space first. The producer concatenates independent frames into one registration, using compressed sizes for routing and registration. The trainer fetches each intersecting frame, checks its length and checksum, decompresses and selects the requested bytes. Packed boundaries can cause duplicate frame transfers. Retained checkpoint bytes are restored in original token and layer order.
+
+### Layer-major R3 with sorted expert IDs
+
+Use this option only for routers that gather scores by expert ID and treat the selected
+experts as a set. In the producer's `PRL_R3_CONFIG`, set the following fields.
+
+```json
+{"compression":"zstd_layer_sorted","zstd_workers":16,"support_compression":"zstd","cp":4,"chunks_per_cp":4}
+```
+
+Within each CP frame and pipeline stage, the writer sorts the expert IDs for each
+token and layer, stores a contiguous `[layers, tokens, top_k]` array, and applies
+Zstd level 1. The writer reuses its compression worker pool for the layout change.
+Readers decode only the frames they need and restore token-major offsets before
+slicing. Both training and checkpoint restore return the IDs in ascending order.
+The original slot order is discarded, so floating-point reductions can differ.
+Use `"compression":"zstd"` when replay requires the original order. Upgrade
+readers before enabling the new manifest value on writers. Other trace tensors
+use ordinary Zstd. Sampler support defaults to ordinary Zstd and accepts a
+separate `support_compression` setting of `"none"` or `"zstd"`.
+
+See the [12×TP2 study](12tp2-r3-compression/README.md) for the same-input
+comparison, online timings and a CPU smoke run with `bench_master.py`. The
+`compression_cpu` counter covers frame compression. Time the layout pass
+separately when comparing the full encoding cost.
 
 ### Parallel compression
 
