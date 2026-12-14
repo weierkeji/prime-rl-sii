@@ -1,0 +1,329 @@
+diff --git a/src/prime_rl/trainer/rl/data.py b/src/prime_rl/trainer/rl/data.py
+index ca153397..37136b86 100644
+--- a/src/prime_rl/trainer/rl/data.py
++++ b/src/prime_rl/trainer/rl/data.py
+@@ -1,3 +1,4 @@
++import os
+ import queue
+ import threading
+ import time
+@@ -28,6 +29,8 @@ from prime_rl.transports.payload import (
+     materialize_micro_batches,
+     require_rollout_store,
+ )
++from prime_rl.transports.r3p2p.runtime import Reader, new_pool
++from prime_rl.transports.r3p2p.runtime import config as r3_config
+ from prime_rl.utils.logger import format_time, get_logger
+
+
+@@ -251,6 +254,7 @@ class PreparedStep:
+     urls: list[str]
+     ahead: bool
+     """Prepared before the trainer took the step, while it trained the one before."""
++    fetch_error: Exception | None = None
+
+
+ class StepPrefetcher:
+@@ -324,7 +328,15 @@ class DataLoader:
+         seq_len: int,
+         pad_to_multiple_of: int,
+         bin_cost: Callable[[Sequence[int]], int],
++        cp_rank: int = 0,
++        cp_size: int = 1,
++        pp_rank: int = 0,
++        pp_size: int = 1,
+     ):
++        self.reader = None
++        if os.getenv("PRL_R3_CONFIG") and not config.retain:
++            cfg = r3_config()
++            self.reader = Reader(new_pool(cfg), cp_rank, cp_size, pp_rank, pp_size, inflight=cfg.get("inflight", 2))
+         self.world = get_world()
+         self.seq_len = seq_len
+         self.pad_to_multiple_of = pad_to_multiple_of
+@@ -334,7 +346,7 @@ class DataLoader:
+         """The digest of the last step's plans for every data rank (`plan_digest`)."""
+
+         non_dp_world_size = self.world.world_size // dp_world_size
+-        dp_rank = self.world.rank // non_dp_world_size
++        dp_rank = (self.world.rank // cp_size) % dp_world_size if self.reader else self.world.rank // non_dp_world_size
+         self.dp_rank = dp_rank
+         self.dp_world_size = dp_world_size
+         self.payload_pool = ThreadPoolExecutor(32, thread_name_prefix="payload")
+@@ -364,6 +376,7 @@ class DataLoader:
+
+     def get_batch(self) -> list[TensorMicroBatch]:
+         prepared = self.prefetcher.next()
++        self.fetch_error = prepared.fetch_error
+         self.step = prepared.step
+         self.plan_digest = prepared.digest
+         self.failed_micro_batches, self.unbuildable_micro_batches = prepared.failed, prepared.unbuildable
+@@ -393,7 +406,16 @@ class DataLoader:
+             f"in {format_time(time.perf_counter() - start)}"
+         )
+         start = time.perf_counter()
+-        materialized = materialize_micro_batches(plans, self.payload_pool)
++        try:
++            materialized = materialize_micro_batches(plans, self.payload_pool, self.reader)
++            if self.reader is not None:
++                self.reader.record_step(step, self.world.rank, materialized.micro_batches)
++        except Exception as exc:
++            if self.reader is None:
++                raise
++            # Preserve the original failure and join the same digest collective as
++            # successful ranks. Never delete registrations after an ambiguous READ.
++            return PreparedStep(step, plan_digest(plans_per_rank), [], [], [], [], ahead, fetch_error=exc)
+         get_logger().debug(
+             f"Fetched the samples of {len(materialized.micro_batches)} micro batches of step {step} "
+             f"in {format_time(time.perf_counter() - start)}"
+diff --git a/src/prime_rl/trainer/rl/train.py b/src/prime_rl/trainer/rl/train.py
+index 80a806cd..3928de24 100644
+--- a/src/prime_rl/trainer/rl/train.py
++++ b/src/prime_rl/trainer/rl/train.py
+@@ -332,6 +332,10 @@ def train(config: TrainerConfig):
+             if config.data.pad_to_seq_len
+             else rl_micro_batch_multiple(config.model),
+             bin_cost=get_perf_counter(model).flop_counter,
++            cp_rank=parallel_dims.world_mesh["cp"].get_local_rank() if parallel_dims.cp_enabled else 0,
++            cp_size=parallel_dims.cp,
++            pp_rank=parallel_dims.world_mesh["pp"].get_local_rank() if parallel_dims.pp_enabled else 0,
++            pp_size=parallel_dims.pp,
+         )
+     logger.debug(f"Initialized data loader in {format_time(time.perf_counter() - t0)}")
+
+@@ -353,6 +357,8 @@ def train(config: TrainerConfig):
+     start_step = progress.step
+     # One rank per data rank releases its micro batches' arrays.
+     is_data_master = world.rank % (world.world_size // parallel_dims.get_mesh("dp").size()) == 0
++    if not config.data.fake and dataloader.reader is not None:
++        is_data_master = dataloader.reader.rank == dataloader.reader.pp == 0
+     # A trainer restarted on its own trains the retained steps again, and inference already
+     # serves the policies they produced: publish only what it has not finished publishing.
+     published = -1
+@@ -508,7 +514,10 @@ def train(config: TrainerConfig):
+                 seq_lens_are_pre_shard = True
+                 labels = shard_for_cp(labels, cp_rank=cp_rank, cp_world_size=cp_size)
+                 if routed_experts is not None and not defer_vlm_cp_to_model:
+-                    routed_experts = shard_for_cp(routed_experts, cp_rank=cp_rank, cp_world_size=cp_size)
++                    if routed_experts.shape[1] != input_ids.shape[1]:
++                        routed_experts = shard_for_cp(routed_experts, cp_rank=cp_rank, cp_world_size=cp_size)
++                    if routed_experts.shape[1] != input_ids.shape[1]:
++                        raise ValueError("R3 does not match the local CP input")
+                 if label_support is not None:
+                     # The LM head consumes the support after any deferred VLM sharding, so
+                     # it must follow the label shard rather than the input shard.
+@@ -720,9 +729,13 @@ def train(config: TrainerConfig):
+         if not config.data.fake:
+             # Every rank plans the step from the same samples, so all plan the same; ranks that
+             # did not would run collectives of different sizes and hang, so they stop here.
+-            digests = torch.tensor([dataloader.plan_digest, -dataloader.plan_digest], device="cuda")
++            expected = [dataloader.plan_digest, -dataloader.plan_digest]
++            digests = torch.tensor([*expected, int(dataloader.fetch_error is not None)], device="cuda")
+             dist.all_reduce(digests, op=dist.ReduceOp.MAX)
+-            if digests.tolist() != [dataloader.plan_digest, -dataloader.plan_digest]:
++            *observed, fetch_failed = digests.tolist()
++            if fetch_failed:
++                raise RuntimeError(f"P2P payload fetch failed on step {progress.step}") from dataloader.fetch_error
++            if observed != expected:
+                 raise RuntimeError(f"Trainer ranks planned step {progress.step} differently")
+             # Ranks that share a data rank train the same micro batches, so they must drop
+             # the same ones even when only one of them failed to fetch.
+diff --git a/src/prime_rl/transports/payload.py b/src/prime_rl/transports/payload.py
+index 322d3326..762f9d55 100644
+--- a/src/prime_rl/transports/payload.py
++++ b/src/prime_rl/transports/payload.py
+@@ -81,6 +81,7 @@ from prime_rl.transports.batch.types import (
+     SamplerSupport,
+     TrainingSample,
+ )
++from prime_rl.transports.r3p2p.runtime import Reader, Writer, config, detach
+ from prime_rl.utils.logger import get_logger
+ from prime_rl.utils.pathing import confined, is_file_name
+
+@@ -192,6 +193,8 @@ class PayloadServer:
+
+     def __init__(self, bind_host: str, url_host: str | None = None):
+         self.blobs: dict[str, bytes] = {}
++        self.r3 = Writer(config()) if os.getenv("PRL_R3_CONFIG") and type(self) is PayloadServer else None
++        self.registrations = {}
+         self.persisted: dict[str, Path] = {}
+         """Where each blob was last persisted, so the next checkpoint links that file."""
+         self.lock = threading.Lock()
+@@ -199,7 +202,11 @@ class PayloadServer:
+
+         class Handler(BaseHTTPRequestHandler):
+             def do_GET(self) -> None:
+-                blob = server.get(self.path.lstrip("/"))
++                key = self.path.lstrip("/")
++                if self.headers.get("X-Prime-R3") == "1":
++                    blob = server.descriptor(key)
++                else:
++                    blob = server.get(key)
+                 self.send_response(200 if blob is not None else 404)
+                 self.send_header("Content-Length", str(len(blob or b"")))
+                 self.end_headers()
+@@ -250,26 +257,54 @@ class PayloadServer:
+         self.url = f"http://{url_host or bind_host}:{self.http.server_port}"
+
+     def put(self, key: str, blob: bytes) -> None:
++        entry = None
++        if self.r3 is not None:
++            body = _decoder.decode(blob)
++            if body.routed_experts is not None:
++                entry = self.r3.put(body)
++                blob = _encoder.encode(detach(body, entry[1]))
+         with self.lock:
++            if self.r3 is not None and key in self.blobs:
++                if entry is not None:
++                    self.r3.release(entry[0])
++                raise ValueError(f"duplicate live sample {key}")
++            if entry is not None:
++                self.registrations[key] = entry
+             self.blobs[key] = blob
+
++    def descriptor(self, key: str) -> bytes | None:
++        with self.lock:
++            if key not in self.registrations:
++                return None
++            return msgspec.msgpack.encode((self.blobs[key], self.registrations[key][1]))
++
+     def replace(self, key: str, blob: bytes) -> bool:
+         """Rewrite a kept blob; one freed meanwhile stays freed. Whether it was still kept."""
+         with self.lock:
+             if key not in self.blobs:
+                 return False
++            if key in self.registrations:
++                blob = _encoder.encode(detach(_decoder.decode(blob), self.registrations[key][1]))
+             self.blobs[key] = blob
++            self.persisted.pop(key, None)
+             return True
+
+     def set_advantages(self, key: str, values: bytes) -> bool:
+         """Credit a kept sample per token (`credited_body`). Whether it was still kept."""
+-        blob = self.get(key)
++        if self.r3 is not None:
++            with self.lock:
++                blob = self.blobs.get(key)
++        else:
++            blob = self.get(key)
+         return blob is not None and self.replace(key, credited_body(blob, values, key))
+
+     def delete(self, key: str) -> None:
+         with self.lock:
+             self.blobs.pop(key, None)
+             self.persisted.pop(key, None)
++            entry = self.registrations.pop(key, None)
++        if entry is not None:
++            self.r3.release(entry[0])
+
+     def persist(self, directory: str, keys: list[str]) -> list[str]:
+         """Write the blobs `keys` name to `<directory>/<key>` and return the keys
+@@ -285,7 +320,7 @@ class PayloadServer:
+     def persist_blob(self, key: str, path: Path) -> bool:
+         """Make `path` hold the blob `key`; False if this server does not hold it."""
+         with self.lock:
+-            blob, previous = self.blobs.get(key), self.persisted.get(key)
++            blob, previous = self._full(key), self.persisted.get(key)
+         if blob is None:
+             return False
+         if previous is None or not link_or_copy(previous, path):
+@@ -299,7 +334,14 @@ class PayloadServer:
+
+     def get(self, key: str) -> bytes | None:
+         with self.lock:
+-            return self.blobs.get(key)
++            return self._full(key)
++
++    def _full(self, key: str) -> bytes | None:
++        # Persist self-contained bytes, never ephemeral addresses.
++        blob = self.blobs.get(key)
++        if key not in self.registrations:
++            return blob
++        return _encoder.encode(self.r3.restore(_decoder.decode(blob), self.registrations[key]))
+
+     def trained(self, trained: Trained) -> bool:
+         """Whether this server retains trained arrays: only a `RolloutStore` does."""
+@@ -587,14 +629,6 @@ _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+ def _fetch(url: str, attempts: int = 3) -> SampleBody | None:
+     """The body at `url`, or None if it is gone (404) or every attempt failed."""
+-    endpoint = os.environ.get("PRL_RDMA_PAYLOAD_ENDPOINT")
+-    if endpoint:
+-        request = urllib.request.Request(endpoint, data=url.encode("utf-8"), method="POST")
+-        with _opener.open(request, timeout=1800) as response:
+-            body = _decoder.decode(response.read())
+-        if body.routed_experts is None:
+-            raise RuntimeError("RDMA sample is missing its expert routes")
+-        return body
+     for attempt in range(attempts):
+         try:
+             with _opener.open(url, timeout=60) as response:
+@@ -861,11 +895,41 @@ class Materialized:
+     """The fetched samples, for `delete_payloads`."""
+
+
+-def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecutor) -> Materialized:
++def _descriptor(url):
++    request = urllib.request.Request(url, headers={"X-Prime-R3": "1"})
++    with _opener.open(request, timeout=60) as response:
++        blob, manifest = msgspec.msgpack.decode(response.read())
++    return _decoder.decode(blob), manifest
++
++
++def materialize_micro_batches(
++    plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, reader: Reader | None = None
++) -> Materialized:
+     """Fetch the plans' sample bodies and build their micro batches. Never raises for a sample
+-    that could not be fetched: every data rank must reach the step's next collective."""
++    that could not be fetched through the legacy HTTP path. P2P errors are fatal because
++    replay cannot substitute a stale or partial registration."""
+     urls = sorted({sample_url(ref) for plan in plans for ref in plan.samples})
+-    bodies = dict(zip(urls, pool.map(_fetch, urls)))
++    p2p = reader is not None and all(
++        not ref.images and "routed_experts" in ref.fields and not ref.url.startswith("file://")
++        for plan in plans
++        for ref in plan.samples
++    )
++    if p2p:
++        entries = dict(zip(urls, pool.map(_descriptor, urls)))
++        bodies = {url: reader.with_fields(*entry) for url, entry in entries.items()}
++        manifests_by_url = {url: entry[1] for url, entry in entries.items()}
++        del entries
++
++        def read_plan(plan):
++            manifests = [manifests_by_url[sample_url(ref)] for ref in plan.samples]
++            lengths = [ref.num_tokens for ref in plan.samples]
++            return RoutedExperts(*reader.packed(lengths, plan.padding, manifests))
++
++        # Keep a bounded number of independent rank reads in flight while the
++        # trainer packs the other token streams. Consume results in planner order.
++        pending = {i: pool.submit(read_plan, plan) for i, plan in enumerate(plans[: reader.inflight])}
++    else:
++        bodies = dict(zip(urls, pool.map(_fetch, urls)))
+     built = [
+         [
+             build_sample(body, ref, plan) if (body := bodies[sample_url(ref)]) is not None else None
+@@ -890,6 +954,11 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
+         if plan.dummy:
+             micro_batch = make_dummy_batch(micro_batch)
+         assert_token_arrays_aligned(micro_batch)
++        if p2p:
++            micro_batch.routed_experts = pending.pop(index).result()
++            following = index + reader.inflight
++            if following < len(plans):
++                pending[following] = pool.submit(read_plan, plans[following])
+         result.micro_batches.append(micro_batch)
+     if result.failed:
+         get_logger().warning(f"Could not fetch the samples of {len(result.failed)} micro batches")
+diff --git a/src/prime_rl/transports/weights/base.py b/src/prime_rl/transports/weights/base.py
+index 4d9e11f2..ec7301fa 100644
+--- a/src/prime_rl/transports/weights/base.py
++++ b/src/prime_rl/transports/weights/base.py
+@@ -91,7 +91,7 @@ class WeightSender(ABC):
+             deadline = time.monotonic() + self.timeout
+             while not applied.is_file():
+                 if time.monotonic() >= deadline:
+-                    raise TimeoutError(f"Inference has not acknowledged v{step} after RDMA transfer")
++                    raise TimeoutError(f"Inference has not acknowledged v{step} after Mooncake transfer")
+                 time.sleep(0.1)
+
+     def step_dir(self, step: int) -> Path:

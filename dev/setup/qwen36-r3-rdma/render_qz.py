@@ -60,7 +60,7 @@ verification = """(
     until [ -f "$TRAINER_DONE" ] && [ -f "$ORCHESTRATOR_DONE" ]; do sleep 3; done
     if [ "$SLURM_PROCID" = 0 ]; then
         uv run --no-sync python "$PRL_EXPERIMENT_DIR/verify_final_policy.py" "$ORCH_ADDR" "$BACKEND_PORT" \\
-            "$INFERENCE_DP_LOCAL" "$PRL_RELAY_STATE/rdma.1.log" "$LOG_DIR/final-policy.json"
+            "$INFERENCE_DP_LOCAL" "$PRL_TRANSFER_STATE" "$LOG_DIR/final-policy.json"
     else
         until [ -s "$LOG_DIR/final-policy.json" ]; do sleep 2; done
     fi
@@ -78,7 +78,7 @@ for name in ("env-worker-pool", "inference", "orchestrator"):
     payload = replace_once(
         payload, f"uv run {name} ", f"uv run --no-sync python -m prime_rl.entrypoints.{name.replace('-', '_')} "
     )
-(state_dir / "node.sh").write_text(header + 'exec bash "$PRL_RELAY_STATE/roles.sh"\n')
+(state_dir / "node.sh").write_text(header + 'exec bash "$PRL_TRANSFER_STATE/roles.sh"\n')
 (state_dir / "roles.sh").write_text("#!/bin/bash\n" + payload)
 print(
     f"Verified local Qwen model, {steps} steps, {completion} output tokens, {context} context tokens, GRPO, Muon and R3 on both ends."
