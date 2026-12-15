@@ -82,6 +82,7 @@ from prime_rl.transports.batch.types import (
     TrainingSample,
 )
 from prime_rl.transports.r3p2p import tensors
+from prime_rl.transports.r3p2p.isolated import IsolatedWriter
 from prime_rl.transports.r3p2p.runtime import Reader, Writer, config, detach
 from prime_rl.transports.r3p2p.support import inline_support
 from prime_rl.utils.logger import get_logger
@@ -199,7 +200,13 @@ class PayloadServer:
 
     def __init__(self, bind_host: str, url_host: str | None = None):
         self.blobs: dict[str, bytes] = {}
-        self.r3 = Writer(config()) if os.getenv("PRL_R3_CONFIG") else None
+        self.r3 = None
+        if os.getenv("PRL_R3_CONFIG"):
+            cfg = config()
+            isolate = cfg.get("isolate_writer", False)
+            if type(isolate) is not bool:
+                raise ValueError("isolate_writer must be a boolean")
+            self.r3 = IsolatedWriter(cfg) if isolate else Writer(cfg)
         self.registrations = {}
         self.persisted: dict[str, Path] = {}
         """Where each blob was last persisted, so the next checkpoint links that file."""
@@ -262,16 +269,16 @@ class PayloadServer:
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         self.url = f"http://{url_host or bind_host}:{self.http.server_port}"
 
+    def close(self) -> None:
+        self.http.shutdown()
+        self.http.server_close()
+        if isinstance(self.r3, IsolatedWriter):
+            self.r3.close()
+
     def put(self, key: str, blob: bytes) -> None:
         entry = None
         if self.r3 is not None:
-            body = _decoder.decode(blob)
-            entry = self.r3.put(body)
-            try:
-                blob = _encoder.encode(detach(body, entry[1]))
-            except Exception:
-                self.r3.release(entry[0])
-                raise
+            entry, blob = self.r3.put_blob(blob)
         with self.lock:
             if self.r3 is not None and key in self.blobs:
                 if entry is not None:

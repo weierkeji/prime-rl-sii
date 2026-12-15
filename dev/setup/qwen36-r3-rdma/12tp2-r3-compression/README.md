@@ -37,6 +37,12 @@ R3 记录每个 token 在每个 MoE 层选中的专家 ID。Qwen3.6-35B-A3B 的�
 
 默认 `zstd_workers=1` 时在调用线程执行。更大的值启用共享工作池，每帧使用单线程 Zstd，读取端按请求逐帧解码。`support_compression` 可单独设为 `none` 或 `zstd`，新格式下省略它时 Top-P 使用普通 Zstd。切回 `zstd` 后新产生的样本保留原顺序。新版读取端支持同批混用三种格式，旧版读取端不能读新标记。已经排序的样本无法借助回退还原旧槽位。
 
+### 独立传输进程
+
+在 Linux 上，给 rollout 样本服务的 `PRL_R3_CONFIG` 文件增加 `"isolate_writer": true` 并重启该服务。该开关默认关闭，可以独立于压缩格式设置。[样本服务](../../../../src/prime_rl/transports/payload.py)的每个实例启动一个[发布子进程](../../../../src/prime_rl/transports/r3p2p/isolated.py)。要在 local、fast、slow 各运行一个发布进程，就让每个节点上的 rollout 共用一个样本服务。训练端、已有的中转和权重同步服务保持原配置。
+
+父进程将样本写入匿名共享内存文件 `memfd`，通过 Unix 域套接字发送文件描述符。子进程完成 R3 排序与压缩、Top-P 和其他字段的编码、Mooncake 注册和中转，随后返回样本清单和去掉大字段的样本。删除样本时释放对应的注册内存和租约，服务关闭时清理剩余样本。并发交接期间的共享内存需单独预留。
+
 ## 同一份 R3 能节省多少字节
 
 正式训练后，在 B、C、D 各自的原节点上，对每组的 128 份原始 R3 分别跑 5 种编码。预热后轮换执行次序。表中两种格式均为 **Zstd 级别 1、16 个编码线程**，同一行使用完全相同的原始字节。GB 按 10⁹ 字节计算。节省比例的分母是普通 Zstd 编码字节数。
@@ -64,7 +70,9 @@ D 组的 128 份输入使用排序格式时，编码累计 1.859 秒，其中排
 
 train、local、fast 各用 8 张 H200，slow 使用 8 张 L40S。三个 rollout 节点各 4 个 TP2 引擎，分别完成 52、52、24 个回答。train ↔ local 使用 RDMA，train 和 local 往返 fast 使用 8 路 Mooncake TCP。slow 往返 train 每方向 1 个 CPU 模型部署，往返 local、fast 每方向各 4 个，共 18 个。12 个方向均沿用 [拓扑对照实验的链路标定](https://github.com/weierkeji/prime-rl-sii/pull/3)。
 
-A 对应上述实验的拓扑开启组。B 同时改了布局和编码线程数。C 将相同的实验调度控制器嵌入 [PR #2](https://github.com/weierkeji/prime-rl-sii/pull/2) 的编译版 Master。D 使用本机共享内存和 Unix 域套接字交接样本。实测基于 `2311b78a` 和实验目录中的采集代码，进程隔离只用于 D 组，本改动不改变系统进程部署。相邻各组分别有 89/128 个回答生成的 token 序列相同，不能假设线上各组的 R3 原始输入相同。
+A 对应上述实验的拓扑开启组。B 同时改了布局和编码线程数。C 将相同的实验调度控制器嵌入 [PR #2](https://github.com/weierkeji/prime-rl-sii/pull/2) 的编译版 Master。实测基于 `2311b78a` 和实验目录中的采集代码。相邻各组分别有 89/128 个回答生成的 token 序列相同，不能假设线上各组的 R3 原始输入相同。
+
+D 组的 [C → D 实验脚本补丁](isolated-rollout.patch) 以 `q36-topo12-1214-d4` 目录为基准，包含 `isolated.py`、`workload.py`、`rollout.py`、`check_fabric.py` 和 `verify_ipc.py`。该组把 rollout 侧的整套 `Fabric` 放入独立进程，通过共享内存文件和 Unix 域套接字交接，local、fast、slow 各处理 52、52、24 份样本。表中 D 组耗时来自这套脚本。仓库的 `isolate_writer` 开关只隔离样本发布，沿用现有的独立中转和权重同步服务。使用 [prepare.sh](../prepare.sh) 构建时已包含该开关，无需手动应用实验补丁。
 
 ### 各阶段的实际耗时
 

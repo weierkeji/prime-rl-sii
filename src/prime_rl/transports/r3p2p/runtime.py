@@ -15,7 +15,7 @@ from pathlib import Path
 import msgspec
 import numpy as np
 
-from prime_rl.transports.batch.types import MMRefs, TraceTensor
+from prime_rl.transports.batch.types import MMRefs, SampleBody, TraceTensor
 
 from . import tensors
 from .layout import Layout, packed_ranges, zigzag
@@ -181,11 +181,13 @@ class Writer:
 
     def revise(self, entry, body):
         """Scoring and credit update only their own columns before handing references to training."""
+        self.revise_columns(entry, body.ref_logprobs, body.advantages)
+
+    def revise_columns(self, entry, ref_logprobs, advantages):
         pins, manifest = entry
         changes = {}
         try:
-            for name in ("ref_logprobs", "advantages"):
-                data = getattr(body, name)
+            for name, data in (("ref_logprobs", ref_logprobs), ("advantages", advantages)):
                 if data is None:
                     continue
                 n = manifest["tokens"]
@@ -201,6 +203,15 @@ class Writer:
             manifest["columns"][name] = meta
             if previous is not None:
                 self.publisher.release(*previous)
+
+    def put_blob(self, blob):
+        body = msgspec.msgpack.decode(blob, type=SampleBody)
+        entry = self.put(body)
+        try:
+            return entry, msgspec.msgpack.encode(detach(body, entry[1]))
+        except Exception:
+            self.release(entry[0])
+            raise
 
     def put(self, body):
         pins, manifest = {}, {}

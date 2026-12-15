@@ -58,6 +58,27 @@ For each relay use its own `site`, `capacity_mib`, `protocol`, `engines`, `peers
 
 The [two-host launcher](README.md) checks an actual engine probe, eight rank receipts per training step, policy versions and expert checksums. It uses a dedicated sync process on each host. Additional env worker pools require separate deployment.
 
+### Optional rollout writer process
+
+On Linux, add `"isolate_writer": true` to the rollout sample server's
+`PRL_R3_CONFIG` file and restart that server. The default is `false`. Each
+`PayloadServer` or retained `RolloutStore` starts one [writer process](../../../src/prime_rl/transports/r3p2p/isolated.py).
+For one writer per rollout host, share one sample server on that host.
+The trainer, relay and weight sync processes keep their existing settings.
+
+The HTTP server passes each encoded sample through an anonymous Linux memory
+file (`memfd`) over a private Unix socket. The child handles R3 layout, Top-P,
+compression, placement and Mooncake registrations. It returns the detached
+sample and manifest when staging completes. Scoring and credit updates send
+only the revised columns. The child also restores full samples for HTTP reads
+and checkpoints and releases registrations on deletion or shutdown.
+
+Budget host memory for in-flight samples in addition to `capacity_mib` and CPU
+threads for each writer's `zstd_workers`. Isolation can reduce delays from
+response parsing, but the handoff adds work. Compare the full publication
+window as well as the delay before a write. See the [12×TP2 experiment](12tp2-r3-compression/README.md)
+for measurements of the separate experiment scripts.
+
 ## Training trace tensors
 
 Set `PRL_R3_CONFIG` on the rollout store, env workers and trainer processes.

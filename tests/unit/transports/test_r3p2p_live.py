@@ -1,6 +1,7 @@
 """Real Mooncake TCP, payload HTTP, and trainer packing on CPU."""
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -25,13 +26,17 @@ from prime_rl.transports.r3p2p.tensors import as_tensor, model_inputs
 from prime_rl.transports.r3p2p.transport import Pool
 
 
+@pytest.mark.parametrize("isolate_writer", [False, True])
 @pytest.mark.parametrize("compression", ["none", "zstd", "zstd_layer_sorted"])
-def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
+def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression, isolate_writer):
     host = "127.0.0.1"
     stages = [[0, 2], [1, 3]]
     cfg = dict(
         site="source",
         compression=compression,
+        isolate_writer=isolate_writer,
+        preallocate_source=isolate_writer,
+        zstd_workers=2,
         target="train",
         capacity_mib=16,
         cp=4,
@@ -49,6 +54,9 @@ def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
     refs = []
     arrays = []
     try:
+        if isolate_writer:
+            assert server.r3.process.pid != os.getpid()
+            assert server.r3.process.poll() is None
         for i, n in enumerate([17, 13]):
             key = f"doc{i}"
             routes = np.arange(n * 4 * 2, dtype=np.int16).reshape(n, 4, 2) + i * 1000
@@ -69,6 +77,9 @@ def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
                 sampler_support=support,
                 trace_tensors={"encoder_states": as_tensor(routes[:, 0].astype(np.float32))},
             )
+            if i == 0:
+                with pytest.raises(ValueError, match="trace rows differ"):
+                    server.put(key, msgspec.msgpack.encode(msgspec.structs.replace(body, token_ids=b"")))
             server.put(key, msgspec.msgpack.encode(body))
             assert server.set_advantages(key, np.ones(n, np.float32).tobytes())
             saved = tmp_path / key
@@ -144,9 +155,12 @@ def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
         for key in list(server.blobs):
             server.delete(key)
         pool.drain()
-        server.http.shutdown()
-        server.http.server_close()
-    assert not server.r3.publisher.pool.used and not pool.used
+        server.close()
+    assert not pool.used
+    if isolate_writer:
+        assert server.r3.process.returncode == 0
+    else:
+        assert not server.r3.publisher.pool.used
 
 
 def test_multihop_release_and_cache_eviction():
