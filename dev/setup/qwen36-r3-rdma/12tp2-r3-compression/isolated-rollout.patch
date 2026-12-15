@@ -1,0 +1,375 @@
+diff --git a/isolated.py b/isolated.py
+new file mode 100644
+--- /dev/null
++++ b/isolated.py
+@@ -0,0 +1,170 @@
++"""Own the rollout-side Mooncake pools in an interpreter separate from HTTP response handling."""
++import asyncio
++from contextlib import asynccontextmanager
++import json
++import mmap
++import os
++from pathlib import Path
++import socket
++import subprocess
++import sys
++import time
++import traceback
++
++import msgspec
++
++from experiment import LOCAL, ROOT, read, wait, write
++from fabric import Fabric, SITES
++from prime_rl.transports.batch.types import SampleBody
++
++
++def paths(area, key):
++    if type(key) is not int or key < 0:
++        raise ValueError("Expected integer draw ID")
++    return area / f"{key}.routes", area / f"{key}.body"
++
++
++class TransportClient:
++    def __init__(self, role, base, area, pid):
++        self.site = SITES[role]
++        self.base = base
++        self.area = area
++        self.pid = pid
++        self.samples = {}
++
++    def rpc(self, op, **payload):
++        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
++            channel.settimeout(2400)
++            channel.connect(str(self.area / "rpc.sock"))
++            channel.sendall(json.dumps(dict(op=op, **payload)).encode() + b"\n")
++            with channel.makefile("rb") as reader:
++                reply = json.loads(reader.readline(65536))
++        if reply.get("pid") != self.pid or "error" in reply:
++            raise RuntimeError(reply.get("error", "Unexpected transport process"))
++        return reply["result"]
++
++    def publish(self, key, body):
++        begin = time.time()
++        raw, meta = paths(self.area, key)
++        routes = body.routed_experts
++        small = msgspec.structs.replace(body, routed_experts=msgspec.structs.replace(routes, data=b""))
++        with raw.open("xb") as out:
++            nr = out.write(routes.data)
++        with meta.open("xb") as out:
++            nm = out.write(msgspec.msgpack.encode(small))
++        submitted = time.time()
++        result = self.rpc("publish", key=key, nr=nr, nm=nm)
++        raw.unlink()
++        meta.unlink()
++        end = time.time()
++        self.samples[key] = dict(begin=begin, submitted=submitted, end=end, nr=nr, nm=nm, **result["trace"])
++        return result["fields"]
++
++    async def release(self):
++        return await asyncio.to_thread(self.rpc, "release")
++
++    async def transfer(self, name, root):
++        return await asyncio.to_thread(self.rpc, "transfer", name=name, root=str(root))
++
++
++def forward(fabric, area, key, nr, nm):
++    raw, meta = paths(area, key)
++    if raw.stat().st_size != nr or meta.stat().st_size != nm:
++        raise ValueError("Incomplete shared-memory payload")
++    body = msgspec.msgpack.decode(meta.read_bytes(), type=SampleBody)
++    routes = body.routed_experts
++    if routes.data or routes.dtype != "uint8" or routes.shape[1:] != [40,8] or nr != routes.shape[0]*320:
++        raise ValueError("Invalid R3 buffer")
++    with raw.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
++        body = msgspec.structs.replace(body, routed_experts=msgspec.structs.replace(routes, data=data))
++        start = time.time()
++        fields = fabric.publish(key, body)
++        stop = time.time()
++    return dict(fields=fields,trace=dict(service_begin=start,service_end=stop))
++
++
++async def serve(role, base, area, aware):
++    pid = os.getpid()
++    closing = asyncio.Event()
++    ipc = base / "ipc"
++    count = 0
++    async with Fabric(role, base, True, aware=aware) as fabric:
++        async def call(request):
++            nonlocal count
++            op = request.pop("op")
++            if op == "publish":
++                result = await asyncio.to_thread(forward, fabric, area, **request)
++                count += 1
++                return result
++            if op == "release":
++                return await fabric.release()
++            if op in ("transfer","verify"):
++                root = Path(request["root"]).resolve()
++                if LOCAL not in root.parents:
++                    raise ValueError("Invalid node-local path")
++                if op == "transfer":
++                    return await fabric.transfer(request["name"], root)
++                if base == ROOT/"links"/"sorted":
++                    from check_fabric import check_paths
++                    return await check_paths(role,base,root,fabric)
++            if op == "stop":
++                if fabric.pins or fabric.pool.used:
++                    raise RuntimeError("Active transport leases during stop")
++                return count
++            raise ValueError(f"Unknown command {op}")
++
++        async def handle(reader, writer):
++            request = json.loads(await reader.readline())
++            stop = request["op"]=="stop"
++            try:
++                answer = dict(pid=pid, result=await call(request))
++            except Exception:
++                answer = dict(pid=pid,error=traceback.format_exc()[-8000:])
++            writer.write(json.dumps(answer).encode()+b"\n")
++            await writer.drain()
++            writer.close()
++            await writer.wait_closed()
++            if stop:
++                closing.set()
++
++        async with await asyncio.start_unix_server(handle, path=str(area/"rpc.sock")):
++            write(ipc/f"{role}.ready", dict(pid=pid, site=fabric.site))
++            await closing.wait()
++    write(ipc/f"{role}.done", dict(pid=pid, count=count, clean=True))
++
++
++@asynccontextmanager
++async def transport(role,base,slow,aware=True):
++    if role=="train":
++        async with Fabric(role,base,slow,aware=aware) as local:
++            yield local
++        return
++    assert slow and aware
++    ipc = base / "ipc"
++    ipc.mkdir(exist_ok=True, parents=True)
++    area = LOCAL / ("ipc-"+base.name)
++    area.mkdir(mode=0o700, exist_ok=False, parents=True)
++    args = ["uv", "run", "--no-sync", "python", "-u", str(ROOT/"isolated.py"), role, str(base), str(area)]
++    with (ipc/f"{role}.log").open("ab") as log:
++        proc = subprocess.Popen(args,stdout=log,stderr=subprocess.STDOUT)
++        try:
++            ready = read(await wait(ipc/f"{role}.ready", [proc], timeout=950))
++            pid = ready["pid"]
++            assert pid!=os.getpid() and ready["site"]==SITES[role]
++            client=TransportClient(role,base,area,pid)
++            yield client
++            count=await asyncio.to_thread(client.rpc,"stop")
++            if await asyncio.to_thread(proc.wait,timeout=90):
++                raise RuntimeError(f"{role} transport failed to exit cleanly")
++            assert count==len(client.samples)
++            write(ipc/f"{role}.json",dict(rollout_pid=os.getpid(),fabric_pid=pid,site=client.site,samples=client.samples))
++        finally:
++            if proc.poll() is None:
++                proc.terminate()
++                await asyncio.to_thread(proc.wait,timeout=25)
++    (area/"rpc.sock").unlink(missing_ok=True)
++    area.rmdir()
++
++
++if __name__=="__main__":
++    asyncio.run(serve(sys.argv[1],Path(sys.argv[2]),Path(sys.argv[3]),True))
+diff --git a/workload.py b/workload.py
+--- a/workload.py
++++ b/workload.py
+@@ -15,7 +15,8 @@
+ import numpy as np
+
+ from experiment import PLAN, ARMS, LOCAL, MODEL, QUESTIONS, ROOT, engine_config, ensure_live, local_dir, process, read, run_dir, trainer_config, verify, wait, write
+-from fabric import Fabric,SITES
++from fabric import SITES
++from isolated import transport
+ from reference_reward import equivalent, graders
+ from answer_box import _boxed_content
+ from runtime_env import audit
+@@ -199,7 +200,7 @@
+ async def run_arm(role,arm):
+     from rollout import rollout
+     base=run_dir(arm)
+-    async with Fabric(role,base,True,aware=arm["topology_aware"]) as link:
++    async with transport(role,base,True,aware=arm["topology_aware"]) as link:
+         if role=="train":
+             prompts=await asyncio.to_thread(make_prompts)
+             await training_arm(arm,link,prompts)
+diff --git a/rollout.py b/rollout.py
+--- a/rollout.py
++++ b/rollout.py
+@@ -18,10 +18,13 @@
+ from prime_rl.transports.batch.types import SamplerSupport
+
+
+-async def api(session, port, path, payload=None):
++async def api(session, port, path, payload=None, timings=None):
+     async with session.request("GET" if payload is None else "POST", f"http://127.0.0.1:{port}/{path}",json=payload) as res:
+         if res.status != 200:
+             raise RuntimeError(f"Engine {port} {path} returned {res.status}: {(await res.text())[:600]}")
++        if timings is not None:
++            await res.read()
++            timings["json_begin"]=time.time()
+         return await res.json(content_type=None)
+
+
+@@ -129,11 +132,17 @@
+
+ async def draw(session,arm,role,rep,step,row,prompt,fabric):
+     req=request(arm,prompt,step-1,seed=PLAN["seed"]+row["draw_id"])
++    timings={}
+     start=time.time()
+-    choice=(await api(session,rep["port"],"inference/v1/generate",req))["choices"][0]
++    choice=(await api(session,rep["port"],"inference/v1/generate",req,timings=timings))["choices"][0]
+     end=time.time()
+-    body=await asyncio.to_thread(pack,choice,prompt,step-1)
+-    item=dict(**row,role=role,seed=req["sampling_params"]["seed"],token_hash=hashlib.sha256(body.token_ids).hexdigest(),
++    def timed_pack():
++        timings["pack_begin"]=time.time()
++        body=pack(choice,prompt,step-1)
++        timings["pack_end"]=time.time()
++        return body
++    body=await asyncio.to_thread(timed_pack)
++    item=dict(**row,role=role,response_timings=timings,seed=req["sampling_params"]["seed"],token_hash=hashlib.sha256(body.token_ids).hexdigest(),
+               finish_reason=choice.get("finish_reason"),prompt_tokens=len(prompt),output_tokens=len(choice["token_ids"]),start=start,
+               end=end,version=step-1,support_entries=len(body.sampler_support.ids)//4)
+     del choice
+diff --git a/check_fabric.py b/check_fabric.py
+--- a/check_fabric.py
++++ b/check_fabric.py
+@@ -12,7 +12,8 @@
+ import numpy as np
+
+ from experiment import ARMS, engine_config, MODEL, ROOT, LOCAL, read, write, wait
+-from fabric import Fabric,SITES
++from fabric import SITES
++from isolated import transport
+ from prime_rl.transports.r3p2p import runtime
+ from prime_rl.transports.batch.types import SampleBody,RoutedExperts,SamplerSupport
+
+@@ -55,6 +56,41 @@
+     assert pool.protocol_bytes["tcp"] and pool.protocol_bytes["rdma"]
+     return dict(pool.protocol_bytes)
+
++async def check_paths(role,base,root,f):
++    opts=f.weights.config
++    edges=list(opts["links"])
++    for i,allowed in enumerate((
++        {("train","local"),("local","fast"),("train","slow")},
++        {("train","fast"),("fast","local"),("fast","slow")},
++    ),77):
++        opts["links"]=[e for e in edges if (e["src"],e["dst"]) in allowed]
++        f.weights.fingerprint=hashlib.sha256(json.dumps(opts,sort_keys=True).encode()).hexdigest()
++        alt=root if role=="train" else root.parent/str(i)
++        if role=="train":
++            write(base/"placement"/f"alternate-{i}.json",opts)
++        extra=await f.transfer(f"step_{i}",alt)
++        print("Alternate tree",i,extra,flush=True)
++        if role!="train":
++            shutil.rmtree(alt)
++    if role in ("rdma","tcp"):
++        for src,dst in (("local","fast"),("fast","local")):
++            name=f"stage-{src}-{dst}"
++            if f.site==src:
++                data=np.random.default_rng(916).integers(0,256,16*2**20+17,dtype=np.uint8)
++                k,r=f.pool.keep(data)
++                reply=await asyncio.to_thread(f.bridge.stage,dst,pull=[asdict(r.slice(0,711)),
++                                                        asdict(r.slice(711,len(data)-711))])
++                write(base/name,dict(key=reply["key"],sha=hashlib.sha256(data).hexdigest()))
++                await wait(base/(name+".ok"),timeout=120)
++                await asyncio.to_thread(f.bridge.stage,dst,release=reply["key"])
++                f.pool.release(k)
++            else:
++                meta=read(await wait(base/name,timeout=120))
++                assert hashlib.sha256(f.pool.live[meta["key"]]).hexdigest()==meta["sha"]
++                write(base/(name+".ok"),True)
++            print("Stage verified",src,dst,flush=True)
++
++
+ async def check(role,idx):
+     base=ROOT/"links"/idx
+     root=LOCAL/idx/"probe"
+@@ -63,41 +99,13 @@
+         shard=next(Path(MODEL).glob("*.safetensors"))
+         with shard.open("rb") as src:
+             (root/"sample").write_bytes(src.read(257<<20))
+-    async with Fabric(role,base,True) as f:
++    async with transport(role,base,True) as f:
+         timing=await f.transfer("probe",root)
+         print("Artifact",timing,flush=True)
+-        opts=f.weights.config
+-        edges=list(opts["links"])
+-        for i,allowed in enumerate((
+-            {("train","local"),("local","fast"),("train","slow")},
+-            {("train","fast"),("fast","local"),("fast","slow")},
+-        ),77):
+-            opts["links"]=[e for e in edges if (e["src"],e["dst"]) in allowed]
+-            f.weights.fingerprint=hashlib.sha256(json.dumps(opts,sort_keys=True).encode()).hexdigest()
+-            alt=root if role=="train" else root.parent/str(i)
+-            if role=="train":
+-                write(base/"placement"/f"alternate-{i}.json",opts)
+-            extra=await f.transfer(f"step_{i}",alt)
+-            print("Alternate tree",i,extra,flush=True)
+-            if role!="train":
+-                shutil.rmtree(alt)
+-        if role in ("rdma","tcp"):
+-            for src,dst in (("local","fast"),("fast","local")):
+-                name=f"stage-{src}-{dst}"
+-                if f.site==src:
+-                    data=np.random.default_rng(916).integers(0,256,16*2**20+17,dtype=np.uint8)
+-                    k,r=f.pool.keep(data)
+-                    reply=await asyncio.to_thread(f.bridge.stage,dst,pull=[asdict(r.slice(0,711)),
+-                                                            asdict(r.slice(711,len(data)-711))])
+-                    write(base/name,dict(key=reply["key"],sha=hashlib.sha256(data).hexdigest()))
+-                    await wait(base/(name+".ok"),timeout=120)
+-                    await asyncio.to_thread(f.bridge.stage,dst,release=reply["key"])
+-                    f.pool.release(k)
+-                else:
+-                    meta=read(await wait(base/name,timeout=120))
+-                    assert hashlib.sha256(f.pool.live[meta["key"]]).hexdigest()==meta["sha"]
+-                    write(base/(name+".ok"),True)
+-                print("Stage verified",src,dst,flush=True)
++        if role=="train":
++            await check_paths(role,base,root,f)
++        else:
++            await asyncio.to_thread(f.rpc, "verify", root=str(root))
+         if role=="train":
+             for rep in ("local","fast","slow"):
+                 await wait(base/(rep+".put"),timeout=240)
+diff --git a/verify_ipc.py b/verify_ipc.py
+new file mode 100644
+--- /dev/null
++++ b/verify_ipc.py
+@@ -0,0 +1,32 @@
++from runtime_env import ROOT,read,write
++from pathlib import Path
++import sys
++import json
++from collections import Counter
++
++probe=sys.argv[1]=='probe'
++path=ROOT/('links/sorted' if probe else '05-master-isolated')
++folder=path/'ipc'
++samples={} if probe else {x["draw_id"]:x for x in read(path/"scores-1.json")}
++status={}
++for role,site in [('rdma','local'),('tcp','fast'),('l40s','slow')]:
++    info=read(folder/f"{role}.json")
++    done=read(folder/f"{role}.done")
++    ready=read(folder/f"{role}.ready")
++    assert info["site"]==site and info["rollout_pid"]!=info["fabric_pid"]==ready["pid"]==done["pid"]
++    expected=1 if probe else (24 if site=='slow' else 52)
++    assert done["clean"] and done["count"]==len(info["samples"])==expected
++    for key,row in info["samples"].items():
++        draw=int(key)
++        trace=read(path/f'field-timings/{key}.json')
++        assert trace["producer"]==site
++        assert row["begin"]<=row["submitted"]<=row["service_begin"]<=trace["r3"]["layout_span"][0]
++        assert trace["top_p"]["timestamps"][-1]<=row["service_end"]<=row["end"]
++        if not probe:
++            d=samples[draw]
++            assert d["role"]==role and row["nr"]==d["r3_bytes"]
++            assert d["publish_start"]<=row['begin']<row['end']<=d['publish_end']
++    status[site]=dict(independent_process=True,clean=True,samples=expected)
++proof=dict(verified=True,sites=status)
++write(ROOT/("ipc-"+sys.argv[1]+"-verified.json"),proof)
++print(proof)

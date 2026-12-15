@@ -58,6 +58,27 @@ For each relay use its own `site`, `capacity_mib`, `protocol`, `engines`, `peers
 
 The [two-host launcher](README.md) checks an actual engine probe, eight rank receipts per training step, policy versions and expert checksums. It uses a dedicated sync process on each host. Additional env worker pools require separate deployment.
 
+### Optional rollout writer process
+
+On Linux, add `"isolate_writer": true` to the rollout sample server's
+`PRL_R3_CONFIG` file and restart that server. The default is `false`. Each
+`PayloadServer` or retained `RolloutStore` starts one [writer process](../../../src/prime_rl/transports/r3p2p/isolated.py).
+For one writer per rollout host, share one sample server on that host.
+The trainer, relay and weight sync processes keep their existing settings.
+
+The HTTP server passes each encoded sample through an anonymous Linux memory
+file (`memfd`) over a private Unix socket. The child handles R3 layout, Top-P,
+compression, placement and Mooncake registrations. It returns the detached
+sample and manifest when staging completes. Scoring and credit updates send
+only the revised columns. The child also restores full samples for HTTP reads
+and checkpoints and releases registrations on deletion or shutdown.
+
+Budget host memory for in-flight samples in addition to `capacity_mib` and CPU
+threads for each writer's `zstd_workers`. Isolation can reduce delays from
+response parsing, but the handoff adds work. Compare the full publication
+window as well as the delay before a write. See the [12×TP2 experiment](12tp2-r3-compression/README.md)
+for measurements of the separate experiment scripts.
+
 ## Training trace tensors
 
 Set `PRL_R3_CONFIG` on the rollout store, env workers and trainer processes.
@@ -371,9 +392,34 @@ run_r3_cpu bench_r3.py "$zstd_one" --trainers "$trainers" --rank-processes --fou
 
 ## Optional per-chunk zstd
 
-Set `"compression":"zstd"` in a producer's `PRL_R3_CONFIG`. Default `"none"` enables exact byte subranges for routed experts. Ragged support always uses complete frames. Readers recognize the codec in each manifest, so both representations may coexist within a batch. Both routed experts and sampler support use the sparse delta codec settings in the parent experiment (pyzstd level 1 with frame checksums). The parent R3 path sent uncompressed routes.
+Set `"compression":"zstd"` in a producer's `PRL_R3_CONFIG` for checksummed level 1 frames that preserve expert order. The default `"none"` enables exact byte subranges for routed experts. Ragged support always uses complete frames. Readers recognize the codec in each manifest, so different representations may coexist within a batch.
 
 Each stage is cut in token space first. The producer concatenates independent frames into one registration, using compressed sizes for routing and registration. The trainer fetches each intersecting frame, checks its length and checksum, decompresses and selects the requested bytes. Packed boundaries can cause duplicate frame transfers. Retained checkpoint bytes are restored in original token and layer order.
+
+### Layer-major R3 with sorted expert IDs
+
+Use this option only for routers that gather scores by expert ID and treat the selected
+experts as a set. In the producer's `PRL_R3_CONFIG`, set the following fields.
+
+```json
+{"compression":"zstd_layer_sorted","zstd_workers":16,"support_compression":"zstd","cp":4,"chunks_per_cp":4}
+```
+
+Within each CP frame and pipeline stage, the writer sorts the expert IDs for each
+token and layer, stores a contiguous `[layers, tokens, top_k]` array, and applies
+Zstd level 1. The writer reuses its compression worker pool for the layout change.
+Readers decode only the frames they need and restore token-major offsets before
+slicing. Both training and checkpoint restore return the IDs in ascending order.
+The original slot order is discarded, so floating-point reductions can differ.
+Use `"compression":"zstd"` when replay requires the original order. Upgrade
+readers before enabling the new manifest value on writers. Other trace tensors
+use ordinary Zstd. Sampler support defaults to ordinary Zstd and accepts a
+separate `support_compression` setting of `"none"` or `"zstd"`.
+
+See the [12×TP2 study](12tp2-r3-compression/README.md) for the same-input
+comparison, online timings and a CPU smoke run with `bench_master.py`. The
+`compression_cpu` counter covers frame compression. Time the layout pass
+separately when comparing the full encoding cost.
 
 ### Parallel compression
 

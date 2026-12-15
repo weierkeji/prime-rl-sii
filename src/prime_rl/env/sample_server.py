@@ -217,3 +217,5 @@ def run_sample_server(
         asyncio.run(worker.run())
     except KeyboardInterrupt:
         pass
+    finally:
+        store.close()

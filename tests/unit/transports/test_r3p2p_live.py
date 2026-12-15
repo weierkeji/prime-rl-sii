@@ -1,6 +1,7 @@
 """Real Mooncake TCP, payload HTTP, and trainer packing on CPU."""
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -25,13 +26,17 @@ from prime_rl.transports.r3p2p.tensors import as_tensor, model_inputs
 from prime_rl.transports.r3p2p.transport import Pool
 
 
-@pytest.mark.parametrize("compression", ["none", "zstd"])
-def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
+@pytest.mark.parametrize("isolate_writer", [False, True])
+@pytest.mark.parametrize("compression", ["none", "zstd", "zstd_layer_sorted"])
+def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression, isolate_writer):
     host = "127.0.0.1"
     stages = [[0, 2], [1, 3]]
     cfg = dict(
         site="source",
         compression=compression,
+        isolate_writer=isolate_writer,
+        preallocate_source=isolate_writer,
+        zstd_workers=2,
         target="train",
         capacity_mib=16,
         cp=4,
@@ -49,10 +54,15 @@ def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
     refs = []
     arrays = []
     try:
+        if isolate_writer:
+            assert server.r3.process.pid != os.getpid()
+            assert server.r3.process.poll() is None
         for i, n in enumerate([17, 13]):
             key = f"doc{i}"
             routes = np.arange(n * 4 * 2, dtype=np.int16).reshape(n, 4, 2) + i * 1000
-            arrays.append(routes[:-1])
+            routes = routes[:, :, ::-1]
+            replay = np.sort(routes, axis=-1) if compression == "zstd_layer_sorted" else routes
+            arrays.append(replay[:-1])
             sampled = np.ones(n, np.bool_).tobytes()
             support = SamplerSupport(
                 np.arange(n, dtype=np.int32).tobytes(), np.ones(n, np.int32).tobytes(), sampled, bytes(n * 4)
@@ -67,13 +77,16 @@ def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
                 sampler_support=support,
                 trace_tensors={"encoder_states": as_tensor(routes[:, 0].astype(np.float32))},
             )
+            if i == 0:
+                with pytest.raises(ValueError, match="trace rows differ"):
+                    server.put(key, msgspec.msgpack.encode(msgspec.structs.replace(body, token_ids=b"")))
             server.put(key, msgspec.msgpack.encode(body))
             assert server.set_advantages(key, np.ones(n, np.float32).tobytes())
             saved = tmp_path / key
             assert server.persist_blob(key, saved)
             restored = msgspec.msgpack.decode(saved.read_bytes(), type=SampleBody)
             assert restored.trace_tensors == body.trace_tensors
-            assert restored.routed_experts == body.routed_experts
+            assert restored.routed_experts == RoutedExperts(replay.tobytes(), list(routes.shape), "int16")
             assert restored.logprobs == body.logprobs and restored.sampler_support == support
             assert restored.advantages == np.ones(n, np.float32).tobytes()
             assert server.replace(
@@ -142,9 +155,12 @@ def test_live_rank_views_and_checkpoint(tmp_path, monkeypatch, compression):
         for key in list(server.blobs):
             server.delete(key)
         pool.drain()
-        server.http.shutdown()
-        server.http.server_close()
-    assert not server.r3.publisher.pool.used and not pool.used
+        server.close()
+    assert not pool.used
+    if isolate_writer:
+        assert server.r3.process.returncode == 0
+    else:
+        assert not server.r3.publisher.pool.used
 
 
 def test_multihop_release_and_cache_eviction():
@@ -191,21 +207,24 @@ def test_mixed_frames_and_exact_spans_with_padding(monkeypatch):
         capacity_mib=4,
         links=[dict(src="source", dst="trainer", latency_ms=0.1, mib_s=1000)],
     )
-    writers = [Writer(dict(cfg, compression=codec)) for codec in ("none", "zstd")]
+    codecs = ["none", "zstd_layer_sorted", "zstd"]
+    writers = [Writer(dict(cfg, compression=codec)) for codec in codecs]
     pool = Pool("trainer", "127.0.0.1", 4 << 20)
     entries = []
     original = []
     try:
-        for writer, n in zip(writers, (9, 18), strict=True):
-            arr = np.arange(n * 2 * 3, dtype=np.uint8).reshape(n, 2, 3)
-            original.append(arr)
+        lengths = [9, 18, 12]
+        for writer, codec, n in zip(writers, codecs, lengths, strict=True):
+            arr = np.arange(n * 2 * 8, dtype=np.uint8).reshape(n, 2, 8)[:, :, ::-1]
+            original.append(np.sort(arr, axis=-1) if codec == "zstd_layer_sorted" else arr)
             entries.append(
                 writer.put(SimpleNamespace(routed_experts=RoutedExperts(arr.tobytes(), list(arr.shape), "uint8")))
             )
+            assert entries[-1][1]["compression"] == codec
         expected = np.concatenate([*original, original[0][:5]])
         for rank in (0, 1):
             reader = Reader(pool, rank, 2)
-            buf, shape, dtype = reader.packed([9, 18], 5, [m for _, m in entries])
+            buf, shape, dtype = reader.packed(lengths, 5, [m for _, m in entries])
             np.testing.assert_array_equal(np.frombuffer(buf, dtype).reshape(shape), np.split(expected, 2)[rank])
     finally:
         for writer, (pins, _) in zip(writers, entries):
